@@ -1,0 +1,22 @@
+# Dependencies
+/node_modules
+/.pnp
+.pnp.*
+
+# Next.js
+/.next/
+/out/
+
+# Local SQLite database (personal financial data)
+/data/*.db
+/data/*.db-shm
+/data/*.db-wal
+
+# Environment files
+.env*
+!.env.example
+
+# Misc
+.DS_Store
+*.tsbuildinfo
+next-env.d.ts
