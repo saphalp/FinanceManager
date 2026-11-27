@@ -1,31 +1,37 @@
 "use client";
 
-import React from "react";
-import Link from "next/link";
-import { usePathname } from "next/navigation";
+import React from"react";
+import Link from"next/link";
+import { usePathname, useRouter } from"next/navigation";
 import {
   LayoutDashboard,
+  ArrowLeftRight,
+  PieChart,
   CreditCard,
-  TrendingDown,
-  Landmark,
-  Calculator,
-  Sparkles,
+  Target,
   Database,
-  Link2,
   Lock,
+  Calendar,
+  TrendingUp,
 } from "lucide-react";
-import { useRouter } from "next/navigation";
 import { useFinance } from "./FinanceProvider";
-import { fmtCurrency } from "@/lib/format";
+import { FinanceChatWidget } from "./FinanceChatWidget";
+import { fmtCurrency } from"@/lib/format";
+import { TimeRangePreset } from"@/lib/types";
 
-const NAV_ITEMS = [
+const PRIMARY_NAV = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/cards", label: "Credit Cards", icon: CreditCard },
-  { href: "/debts", label: "Debts & People", icon: TrendingDown },
-  { href: "/assets", label: "Assets & Cash", icon: Landmark },
-  { href: "/connect", label: "Connect Accounts", icon: Link2 },
-  { href: "/income", label: "Paycheck & Taxes", icon: Calculator },
-  { href: "/advisor", label: "AI Advisor", icon: Sparkles, badge: "Free" },
+  { href: "/transactions", label: "Transactions", icon: ArrowLeftRight },
+  { href: "/stocks", label: "Stocks", icon: TrendingUp },
+  { href: "/budgets", label: "Budgets", icon: PieChart },
+  { href: "/debts", label: "Debts", icon: CreditCard },
+  { href: "/goals", label: "Goals", icon: Target },
+];
+
+const SECONDARY_LINKS = [
+  { href: "/connect", label: "Bank Connections" },
+  { href: "/assets", label: "Accounts & Assets" },
+  { href: "/income", label: "Paycheck & Taxes" },
 ];
 
 export function AppShell({
@@ -37,7 +43,7 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { state, saving, error } = useFinance();
+  const { state, saving, error, timeRange, setTimeRange, dateBounds } = useFinance();
 
   const handleLock = async () => {
     await fetch("/api/auth", { method: "DELETE" });
@@ -45,79 +51,87 @@ export function AppShell({
     router.refresh();
   };
 
+  const setPreset = (preset: TimeRangePreset) => {
+    setTimeRange({ ...timeRange, preset });
+  };
+
   return (
-    <div className="min-h-screen bg-[#f6f7f9] text-slate-900">
-      <div className="mx-auto flex min-h-screen max-w-[1440px]">
-        {/* Desktop Sidebar */}
-        <aside className="hidden w-64 shrink-0 flex-col border-r border-slate-200/80 bg-white px-4 py-6 lg:flex">
-          <div className="px-2">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-900 text-sm font-bold text-white shadow-xs">
-                FM
-              </div>
-              <div>
-                <p className="text-sm font-bold tracking-tight text-slate-900">FinanceManager</p>
-                <p className="text-[11px] font-medium text-slate-400">Personal • Supabase DB</p>
-              </div>
-            </div>
-          </div>
+    <div className="min-h-screen bg-[#f7f6f2] text-[#171614]">
+      <div className="flex min-h-screen w-full">
+        {/* Flush Left Sidebar with comfortable internal breathing room */}
+        <aside className="hidden w-64 shrink-0 flex-col border-r border-[#e4e1da] bg-white px-4 py-6 lg:flex">
+          <Link href="/" className="inline-block px-3">
+            <span className="font-serif text-[22px] font-semibold leading-none tracking-[-0.02em] text-[#171614]">
+              Pocket <span className="text-[#14533c]">Money</span>
+            </span>
+          </Link>
 
           <nav className="mt-7 flex-1 space-y-1">
-            {NAV_ITEMS.map((item) => {
+            {PRIMARY_NAV.map((item) => {
               const Icon = item.icon;
               const active = pathname === item.href;
               return (
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`flex items-center justify-between rounded-xl px-3 py-2.5 text-sm font-medium transition-colors ${
+                  className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] font-medium transition-colors ${
                     active
-                      ? "bg-slate-900 text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                      ? "bg-[#14533c] text-white"
+                      : "text-stone-600 hover:bg-stone-100 hover:text-[#171614]"
                   }`}
                 >
-                  <span className="flex items-center gap-2.5">
-                    <Icon className={`h-4 w-4 ${active ? "text-white" : "text-slate-400"}`} />
-                    {item.label}
-                  </span>
-                  {item.badge && (
-                    <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
-                        active ? "bg-white/20 text-white" : "bg-blue-50 text-blue-700"
-                      }`}
-                    >
-                      {item.badge}
-                    </span>
-                  )}
+                  <Icon
+                    className={`h-4 w-4 ${
+                      active ? "text-white" : "text-stone-400"
+                    }`}
+                  />
+                  {item.label}
                 </Link>
               );
             })}
+
+            <div className="pt-7">
+              <p className="px-3 pb-2 text-[10px] font-semibold uppercase tracking-wider text-stone-400">
+                Setup &amp; Accounts
+              </p>
+              <div className="space-y-1">
+                {SECONDARY_LINKS.map((item) => {
+                  const active = pathname === item.href;
+                  return (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      className={`block rounded-lg px-3 py-2 text-xs font-medium transition-colors ${
+                        active
+                          ? "bg-stone-100 text-[#171614]"
+                          : "text-stone-500 hover:bg-stone-50 hover:text-[#171614]"
+                      }`}
+                    >
+                      {item.label}
+                    </Link>
+                  );
+                })}
+              </div>
+            </div>
           </nav>
 
           {state && (
-            <div className="mt-6 rounded-2xl border border-slate-200/80 bg-slate-50/80 p-3.5 text-xs">
-              <div className="flex items-center justify-between text-slate-500">
-                <span>LA Single Take-Home</span>
-                <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                  {state.taxSettings.stateCode}
+            <div className="mt-6 rounded-lg border border-[#e4e1da] bg-[#f7f6f2] p-3.5 text-xs">
+              <div className="flex items-center justify-between text-stone-500">
+                <span>Monthly Net</span>
+                <span className="font-mono font-semibold text-[#171614] tabular-nums">
+                  {fmtCurrency(state.paycheck.netMonthly)}
                 </span>
               </div>
-              <p className="mt-1 text-base font-bold text-slate-900 tabular-nums">
-                {fmtCurrency(state.paycheck.netMonthly)}
-                <span className="text-xs font-normal text-slate-500"> /mo</span>
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-                {fmtCurrency(state.paycheck.netWeekly)}/wk • {fmtCurrency(state.paycheck.netBiweekly)} biweekly
-              </p>
-              <div className="mt-2.5 flex items-center justify-between border-t border-slate-200 pt-2 text-[11px] text-slate-500">
+              <div className="mt-2.5 flex items-center justify-between border-t border-[#e4e1da] pt-2.5 text-[11px] text-stone-500">
                 <span className="flex items-center gap-1.5">
-                  <Database className="h-3.5 w-3.5 text-emerald-600" />
-                  <span>{saving ? "Saving..." : "Synced to Supabase"}</span>
+                  <Database className="h-3 w-3 text-[#14533c]" />
+                  <span>{saving ? "Saving..." : "Synced"}</span>
                 </span>
                 {lockEnabled && (
                   <button
                     onClick={handleLock}
-                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-500 hover:bg-slate-200 hover:text-slate-900"
+                    className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-stone-500 hover:bg-stone-200 hover:text-[#171614]"
                     title="Lock app"
                   >
                     <Lock className="h-3 w-3" /> Lock
@@ -128,34 +142,37 @@ export function AppShell({
           )}
         </aside>
 
-        {/* Main Content Area */}
+        {/* Main Column */}
         <div className="flex min-w-0 flex-1 flex-col">
-          {/* Mobile Header */}
-          <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/90 px-4 py-3 backdrop-blur-md lg:hidden">
+          {/* Mobile Navigation Header */}
+          <header className="sticky top-0 z-30 border-b border-[#e4e1da] bg-white px-4 py-2.5 lg:hidden">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-slate-900 text-xs font-bold text-white">
-                  FM
-                </div>
-                <span className="text-sm font-bold text-slate-900">FinanceManager</span>
-              </div>
-              {state && (
-                <span className="text-xs font-semibold text-slate-700 tabular-nums">
-                  {fmtCurrency(state.paycheck.netMonthly)}/mo net
+              <Link href="/" className="inline-block">
+                <span className="font-serif text-xl font-semibold leading-none tracking-[-0.02em] text-[#171614]">
+                  Pocket <span className="text-[#14533c]">Money</span>
                 </span>
+              </Link>
+              {lockEnabled && (
+                <button
+                  onClick={handleLock}
+                  className="rounded-md p-1.5 text-stone-500 hover:bg-stone-100"
+                  aria-label="Lock"
+                >
+                  <Lock className="h-4 w-4" />
+                </button>
               )}
             </div>
-            <div className="mt-2.5 flex gap-1.5 overflow-x-auto pb-1">
-              {NAV_ITEMS.map((item) => {
+            <div className="mt-2 flex gap-1 overflow-x-auto pb-1">
+              {PRIMARY_NAV.map((item) => {
                 const active = pathname === item.href;
                 return (
                   <Link
                     key={item.href}
                     href={item.href}
-                    className={`shrink-0 rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                    className={`shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium ${
                       active
-                        ? "bg-slate-900 text-white"
-                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                        ? "bg-[#14533c] text-white"
+                        : "bg-stone-100 text-stone-600"
                     }`}
                   >
                     {item.label}
@@ -165,15 +182,78 @@ export function AppShell({
             </div>
           </header>
 
+          {/* Global Time-Range Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#e4e1da] bg-white px-4 py-2 sm:px-6">
+            <div className="flex flex-wrap items-center gap-1">
+              <Calendar className="mr-1 h-3.5 w-3.5 text-stone-400" />
+              {(
+                [
+                  ["this_month","This month"],
+                  ["last_30_days","Last 30 days"],
+                  ["ytd","YTD"],
+                  ["custom","Custom"],
+                ] as Array<[TimeRangePreset, string]>
+              ).map(([preset, label]) => (
+                <button
+                  key={preset}
+                  onClick={() => setPreset(preset)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    timeRange.preset === preset
+                      ? "bg-[#14533c] text-white"
+                      : "text-stone-600 hover:bg-stone-100"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+
+              {timeRange.preset === "custom" && (
+                <div className="ml-1 flex items-center gap-1.5 text-xs">
+                  <input
+                    type="date"
+                    value={timeRange.customStart}
+                    onChange={(e) =>
+                      setTimeRange({ ...timeRange, customStart: e.target.value })
+                    }
+                    className="rounded-md border border-[#e4e1da] bg-[#f7f6f2] px-2 py-1 font-mono text-xs"
+                  />
+                  <span className="text-stone-400">to</span>
+                  <input
+                    type="date"
+                    value={timeRange.customEnd}
+                    onChange={(e) =>
+                      setTimeRange({ ...timeRange, customEnd: e.target.value })
+                    }
+                    className="rounded-md border border-[#e4e1da] bg-[#f7f6f2] px-2 py-1 font-mono text-xs"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3 text-xs text-stone-500">
+              <span className="font-mono tabular-nums">
+                {dateBounds.startDate} – {dateBounds.endDate}
+              </span>
+              <div className="hidden items-center gap-2 sm:flex lg:hidden">
+                {SECONDARY_LINKS.map((l) => (
+                  <Link key={l.href} href={l.href} className="hover:underline">
+                    {l.label}
+                  </Link>
+                ))}
+              </div>
+            </div>
+          </div>
+
           {error && (
-            <div className="mx-6 mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-700">
+            <div className="mx-4 mt-4 rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm text-red-700 sm:mx-6">
               {error}
             </div>
           )}
 
-          <main className="flex-1 p-4 sm:p-6 lg:p-8">{children}</main>
+          <main className="flex-1 p-4 sm:p-6">{children}</main>
         </div>
       </div>
+      <FinanceChatWidget />
     </div>
   );
 }

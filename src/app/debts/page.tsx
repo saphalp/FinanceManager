@@ -1,39 +1,62 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { Suspense, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import {
+  Calendar,
   Car,
   CheckCircle2,
+  History,
   Pencil,
+  Percent,
   Plus,
   Trash2,
   Users,
-  TrendingDown,
-  History,
 } from "lucide-react";
 import { useFinance } from "@/components/FinanceProvider";
 import {
+  computeCardOptimizer,
   computeFinancialSummary,
   DebtStrategy,
   simulateDebtPayoff,
 } from "@/lib/finance-engine";
+import { computeUpcomingBills } from "@/lib/dashboard-engine";
 import { fmtCurrency, fmtCurrencyExact } from "@/lib/format";
 import { DebtPaydownChart } from "@/components/Charts";
-import { PersonalDebt } from "@/lib/types";
+import { CardRewards, CreditCard, PersonalDebt } from "@/lib/types";
 
-export default function DebtsPage() {
+const DEFAULT_REWARDS: CardRewards = {
+  groceries: 1,
+  dining: 1,
+  gas: 1,
+  travel: 1,
+  streaming: 1,
+  online: 1,
+  other: 1,
+};
+
+function DebtsContent() {
+  const searchParams = useSearchParams();
+  const initialView = searchParams.get("view") === "optimizer" ? "optimizer" : "payoff";
+
   const {
     state,
+    loading,
     patchFinance,
+    saveCard,
+    deleteCard,
     savePersonalDebt,
     deletePersonalDebt,
     recordDebtPayment,
     saving,
   } = useFinance();
 
+  const [viewMode, setViewMode] = useState<"payoff" | "optimizer">(initialView);
   const [strategy, setStrategy] = useState<DebtStrategy>("avalanche");
   const [extraBudget, setExtraBudget] = useState<number | null>(null);
+  const [iouTab, setIouTab] = useState<"owed_by_me" | "owed_to_me">("owed_by_me");
 
+  const [editingCard, setEditingCard] = useState<Partial<CreditCard> | null>(null);
   const [editingAuto, setEditingAuto] = useState(false);
   const [autoDraft, setAutoDraft] = useState<{
     lender: string;
@@ -42,12 +65,13 @@ export default function DebtsPage() {
     originalAmount: number;
     apr: number;
     monthlyPayment: number;
+    dueDay: number;
     estimatedVehicleValue: number;
   } | null>(null);
 
   const [editingPerson, setEditingPerson] = useState<Partial<PersonalDebt> | null>(null);
   const [payTarget, setPayTarget] = useState<{
-    type: "personal" | "auto";
+    type: "personal" | "auto" | "card";
     id: number;
     name: string;
     balance: number;
@@ -56,10 +80,40 @@ export default function DebtsPage() {
   const [payNote, setPayNote] = useState("");
 
   const summary = useMemo(() => (state ? computeFinancialSummary(state) : null), [state]);
+  const optimizer = useMemo(
+    () => (state ? computeCardOptimizer(state.creditCards, state.budgets, state.transactions) : null),
+    [state]
+  );
   const activeExtra = extraBudget ?? state?.taxSettings.monthlyExtraDebtBudget ?? 1400;
 
-  const sim = useMemo(() => {
+  const avalancheSim = useMemo(() => {
     if (!state) return null;
+    return simulateDebtPayoff(
+      state.creditCards,
+      state.autoLoan,
+      state.personalDebts,
+      "avalanche",
+      activeExtra,
+      true
+    );
+  }, [state, activeExtra]);
+
+  const snowballSim = useMemo(() => {
+    if (!state) return null;
+    return simulateDebtPayoff(
+      state.creditCards,
+      state.autoLoan,
+      state.personalDebts,
+      "snowball",
+      activeExtra,
+      true
+    );
+  }, [state, activeExtra]);
+
+  const activeSim = useMemo(() => {
+    if (!state) return null;
+    if (strategy === "avalanche") return avalancheSim;
+    if (strategy === "snowball") return snowballSim;
     return simulateDebtPayoff(
       state.creditCards,
       state.autoLoan,
@@ -68,23 +122,56 @@ export default function DebtsPage() {
       activeExtra,
       true
     );
-  }, [state, strategy, activeExtra]);
+  }, [state, strategy, activeExtra, avalancheSim, snowballSim]);
 
-  if (!state || !summary || !sim) return null;
+  const upcomingBills = useMemo(
+    () => (state ? computeUpcomingBills(state, 31) : []),
+    [state]
+  );
 
-  const autoEquity = state.autoLoan.estimatedVehicleValue - state.autoLoan.currentBalance;
-  const autoPaidPct =
-    state.autoLoan.originalAmount > 0
-      ? Math.max(
-          0,
-          Math.min(
-            100,
-            ((state.autoLoan.originalAmount - state.autoLoan.currentBalance) /
-              state.autoLoan.originalAmount) *
-              100
-          )
-        )
-      : 0;
+  if (loading || !state || !summary || !optimizer || !avalancheSim || !snowballSim || !activeSim) {
+    return (
+      <div className="space-y-4">
+        <div className="h-28 animate-pulse rounded-xl border border-[#e4e1da] bg-white" />
+        <div className="h-64 animate-pulse rounded-xl border border-[#e4e1da] bg-white" />
+      </div>
+    );
+  }
+
+  const interestAdvantage = Math.max(
+    0,
+    snowballSim.totalInterestPaid - avalancheSim.totalInterestPaid
+  );
+
+  const allocByKey = new Map(activeSim.thisMonthAllocations.map((a) => [a.key, a]));
+
+  const dueByDay = new Map<number, Array<{ name: string; amount: number; kind: string }>>();
+  for (const c of state.creditCards) {
+    if (c.balance <= 0) continue;
+    const list = dueByDay.get(c.dueDay) ?? [];
+    list.push({ name: c.name, amount: Math.min(c.balance, c.minPayment), kind: "Card" });
+    dueByDay.set(c.dueDay, list);
+  }
+  if (state.autoLoan.currentBalance > 0) {
+    const list = dueByDay.get(state.autoLoan.dueDay) ?? [];
+    list.push({
+      name: state.autoLoan.vehicleName,
+      amount: Math.min(state.autoLoan.currentBalance, state.autoLoan.monthlyPayment),
+      kind: "Auto",
+    });
+    dueByDay.set(state.autoLoan.dueDay, list);
+  }
+
+  const filteredIous = state.personalDebts.filter(
+    (p) => (p.direction ?? "owed_by_me") === iouTab
+  );
+
+  const handleSaveCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCard) return;
+    await saveCard(editingCard);
+    setEditingCard(null);
+  };
 
   const handleSaveAuto = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -109,7 +196,7 @@ export default function DebtsPage() {
       targetType: payTarget.type,
       targetId: payTarget.id,
       amount: amt,
-      note: payNote || "Debt repayment",
+      note: payNote || "Debt payment",
     });
     setPayTarget(null);
     setPayAmount("");
@@ -118,314 +205,347 @@ export default function DebtsPage() {
 
   return (
     <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Debts & Personal Ledger
-          </h1>
-          <p className="mt-1 text-sm text-slate-500">
-            Track total debt paydown across credit cards, your auto loan, and money owed to people.
-          </p>
-        </div>
-
-        <button
-          onClick={() =>
-            setEditingPerson({
-              personName: "",
-              balance: 0,
-              originalAmount: 0,
-              dueNote: "Flexible / 0% APR",
-              priority: state.personalDebts.length + 1,
-              notes: "",
-            })
-          }
-          className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800"
-        >
-          <Plus className="h-4 w-4" />
-          Add Personal Debt
-        </button>
-      </div>
-
-      {/* Top Debt Metrics */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Total All Debts</p>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
-            {fmtCurrency(summary.totalDebt)}
-          </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
-            {fmtCurrency(summary.totalCardsDebt)} cards • {fmtCurrency(summary.autoLoanDebt)} auto •{" "}
-            {fmtCurrency(summary.personalDebtTotal)} people
-          </p>
-        </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Completely Debt-Free</p>
-          <p className="mt-1.5 text-2xl font-bold text-blue-600 tabular-nums">
-            {sim.debtFreeDateLabel}
-          </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
-            In {sim.monthsToDebtFree} months ({sim.monthsSaved} mo faster)
-          </p>
-        </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Interest Saved vs Mins</p>
-          <p className="mt-1.5 text-2xl font-bold text-emerald-600 tabular-nums">
-            {fmtCurrency(sim.interestSaved)}
-          </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
-            Cards clear in {sim.monthsCardsFree} mo
-          </p>
-        </div>
-      </div>
-
-      {/* Debt Trajectory Simulator */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
-        <div className="flex flex-col justify-between gap-4 border-b border-slate-100 pb-4 lg:flex-row lg:items-center">
+      {/* Header + Key Number */}
+      <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
           <div>
-            <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
-              <TrendingDown className="h-5 w-5 text-blue-600" />
-              How Your Total Debt Decreases Over Time
-            </h2>
-            <p className="text-xs text-slate-500">
-              Compare payoff order strategies and extra monthly payment power.
+            <p className="text-xs font-medium uppercase tracking-wider text-[#6d6a64]">
+              Total Debt &amp; Cards
             </p>
+            <div className="mt-1 flex flex-wrap items-baseline gap-3">
+              <h1 className="text-3xl font-bold tracking-tight text-[#171614] tabular-nums">
+                {fmtCurrency(summary.totalDebt)}
+              </h1>
+              <span className="text-xs text-[#6d6a64] tabular-nums">
+                Monthly interest cost:{" "}
+                <strong className="font-mono text-red-600">
+                  {fmtCurrencyExact(summary.monthlyTotalInterestEst)}/mo
+                </strong>{" "}
+                ({fmtCurrency(summary.monthlyCardInterestEst)} cards +{" "}
+                {fmtCurrency(summary.monthlyAutoInterestEst)} auto)
+              </span>
+            </div>
+            <div className="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-[#6d6a64] tabular-nums">
+              <span>
+                Card utilization:{" "}
+                <strong
+                  className={
+                    summary.overallUtilizationPct > 30 ? "text-red-600" : "text-emerald-600"
+                  }
+                >
+                  {summary.overallUtilizationPct.toFixed(1)}%
+                </strong>{" "}
+                ({fmtCurrency(summary.totalCardsDebt)} / {fmtCurrency(summary.totalCardsLimit)}, target &lt; 30%)
+              </span>
+              <span>•</span>
+              <span className="font-mono">
+                Optimal cashback: {fmtCurrency(optimizer.estimatedAnnualCashback)}/yr
+              </span>
+            </div>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {(
-              [
-                ["avalanche", "Avalanche (Save Most $)"],
-                ["personal_first", "People First (Nemica/Anup/Biswo)"],
-                ["snowball", "Snowball (Quick Wins)"],
-              ] as Array<[DebtStrategy, string]>
-            ).map(([k, label]) => (
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-[#e4e1da] bg-[#faf9f6] p-0.5 text-xs">
               <button
-                key={k}
-                onClick={() => setStrategy(k)}
-                className={`rounded-xl px-3 py-1.5 text-xs font-medium transition-colors ${
-                  strategy === k
-                    ? "bg-slate-900 text-white"
-                    : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                type="button"
+                onClick={() => setViewMode("payoff")}
+                className={`rounded-md px-2.5 py-1.5 font-medium ${
+                  viewMode === "payoff" ? "bg-[#14533c] text-white" : "text-[#5b5853]"
                 }`}
               >
-                {label}
+                Payoff &amp; Accounts
               </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("optimizer")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium ${
+                  viewMode === "optimizer" ? "bg-[#14533c] text-white" : "text-[#5b5853]"
+                }`}
+              >
+                <Percent className="h-3 w-3" />
+                Cashback Optimizer
+              </button>
+            </div>
+
+            <button
+              onClick={() =>
+                setEditingCard({
+                  name: "",
+                  issuer: "",
+                  last4: "",
+                  balance: 0,
+                  creditLimit: 5000,
+                  apr: 21.99,
+                  minPayment: 50,
+                  dueDay: 15,
+                  statementDay: 20,
+                  color: "#14533c",
+                  rewards: { ...DEFAULT_REWARDS },
+                  notes: "",
+                })
+              }
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#e4e1da] bg-white px-3 py-1.5 text-xs font-medium text-[#171614] hover:bg-[#faf9f6]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add Card
+            </button>
+
+            <button
+              onClick={() =>
+                setEditingPerson({
+                  personName: "",
+                  balance: 0,
+                  originalAmount: 0,
+                  dueNote: "Flexible / 0% APR",
+                  priority: state.personalDebts.length + 1,
+                  direction: iouTab,
+                  notes: "",
+                })
+              }
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#14533c] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#114431]"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add IOU
+            </button>
+          </div>
+        </div>
+
+        {viewMode === "payoff" && (
+          <div className="mt-5 grid grid-cols-1 gap-4 border-t border-[#eeebe4] pt-5 lg:grid-cols-12">
+            <div className="space-y-3 lg:col-span-4">
+              <div className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] p-3.5">
+                <div className="flex items-center justify-between text-xs font-medium">
+                  <span>What if I add extra / month</span>
+                  <span className="font-mono text-sm font-bold text-[#171614] tabular-nums">
+                    +{fmtCurrency(activeExtra)}/mo
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={3200}
+                  step={50}
+                  value={activeExtra}
+                  onChange={(e) => setExtraBudget(Number(e.target.value))}
+                  className="mt-2.5 w-full accent-[#14533c]"
+                />
+                <div className="mt-1 flex justify-between text-[11px] text-[#6d6a64] tabular-nums">
+                  <span>$0 extra</span>
+                  <span>Total pay: {fmtCurrency(activeSim.totalMonthlyDebtPayment)}/mo</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setStrategy("avalanche")}
+                  className={`rounded-lg border p-3 text-left transition-colors ${
+                    strategy === "avalanche"
+                      ? "border-[#14533c] bg-[#f2f6f4]"
+                      : "border-[#e4e1da] hover:bg-[#faf9f6]"
+                  }`}
+                >
+                  <p className="text-[11px] font-semibold uppercase text-[#6d6a64]">Avalanche</p>
+                  <p className="mt-1 font-mono text-base font-bold tabular-nums">
+                    {avalancheSim.debtFreeDateLabel}
+                  </p>
+                  <p className="text-[11px] text-[#6d6a64] tabular-nums">
+                    {avalancheSim.monthsToDebtFree} mo • {fmtCurrency(avalancheSim.totalInterestPaid)} int
+                  </p>
+                  <p className="mt-1 font-mono text-[11px] font-medium text-emerald-600">
+                    Saves {fmtCurrency(avalancheSim.interestSaved)}
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setStrategy("snowball")}
+                  className={`rounded-lg border p-3 text-left transition-colors ${
+                    strategy === "snowball"
+                      ? "border-[#14533c] bg-[#f2f6f4]"
+                      : "border-[#e4e1da] hover:bg-[#faf9f6]"
+                  }`}
+                >
+                  <p className="text-[11px] font-semibold uppercase text-[#6d6a64]">Snowball</p>
+                  <p className="mt-1 font-mono text-base font-bold tabular-nums">
+                    {snowballSim.debtFreeDateLabel}
+                  </p>
+                  <p className="text-[11px] text-[#6d6a64] tabular-nums">
+                    {snowballSim.monthsToDebtFree} mo • {fmtCurrency(snowballSim.totalInterestPaid)} int
+                  </p>
+                  <p className="mt-1 font-mono text-[11px] font-medium text-emerald-600">
+                    Saves {fmtCurrency(snowballSim.interestSaved)}
+                  </p>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#6d6a64]">
+                <span>
+                  {interestAdvantage > 10
+                    ? `Avalanche saves ${fmtCurrency(interestAdvantage)} more.`
+                    : "Avalanche & Snowball cost nearly the same."}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setStrategy("utilization")}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      strategy === "utilization"
+                        ? "bg-[#14533c] text-white"
+                        : "border border-[#e4e1da] text-[#5b5853]"
+                    }`}
+                  >
+                    &lt;30% Util
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStrategy("personal_first")}
+                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      strategy === "personal_first"
+                        ? "bg-[#14533c] text-white"
+                        : "border border-[#e4e1da] text-[#5b5853]"
+                    }`}
+                  >
+                    People First
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="lg:col-span-8">
+              <DebtPaydownChart data={activeSim.trajectory} />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {viewMode === "optimizer" ? (
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-6">
+          <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-semibold text-[#171614]">
+                <Percent className="h-4 w-4 text-[#14533c]" />
+                Card Cashback Optimizer — Which Card to Use for What
+              </h2>
+              <p className="mt-0.5 text-xs text-[#6d6a64]">
+                Calculated from your cards&apos; category multipliers and{" "}
+                {optimizer.spendSourceUsed === "actual"
+                  ? "your actual monthly spending."
+                  : optimizer.spendSourceUsed === "mixed"
+                  ? "your actual spending with budget fallbacks."
+                  : "your monthly spending budget."}
+                {optimizer.allCardsFlatRewards &&
+                  " All cards currently share flat rates — edit any card to set category multipliers."}
+              </p>
+            </div>
+            <div className="rounded-lg bg-emerald-50 px-3.5 py-2 text-right">
+              <p className="text-[11px] font-medium text-emerald-700">Projected Rewards</p>
+              <p className="font-mono text-sm font-bold text-emerald-900 tabular-nums">
+                {fmtCurrencyExact(optimizer.estimatedMonthlyCashback)}/mo (
+                {fmtCurrency(optimizer.estimatedAnnualCashback)}/yr)
+              </p>
+              <p className="font-mono text-[11px] text-emerald-700 tabular-nums">
+                {optimizer.extraRewardsVsFlat >= 0 ? "+" : "-"}
+                {fmtCurrency(Math.abs(optimizer.extraRewardsVsFlat))}/yr vs flat 1.5% card
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {optimizer.recommendations.map((rec) => (
+              <div
+                key={rec.category}
+                className="rounded-xl border border-[#e4e1da] bg-[#faf9f6] p-4"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6d6a64]">
+                    {rec.label}
+                  </span>
+                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-xs font-bold text-emerald-800 tabular-nums">
+                    {rec.rewardRatePct}% back
+                  </span>
+                </div>
+
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <p className="truncate text-sm font-bold text-[#171614]">
+                    {rec.bestCard ? rec.bestCard.name : "No card"}
+                  </p>
+                  {rec.bestCard && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingCard(rec.bestCard)}
+                      className="shrink-0 rounded p-1 text-[#8f8c85] hover:bg-white hover:text-[#171614]"
+                      title="Edit card multipliers"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="mt-2 flex items-center justify-between font-mono text-xs text-[#6d6a64] tabular-nums">
+                  <span>Spend: {fmtCurrency(rec.monthlySpend)}/mo</span>
+                  <span className="font-semibold text-emerald-700">
+                    +{fmtCurrencyExact(rec.monthlyCashback)}/mo
+                  </span>
+                </div>
+
+                {rec.runnerUpCard && (
+                  <p className="mt-2 border-t border-[#e4e1da] pt-2 text-[11px] text-[#8f8c85]">
+                    Backup: {rec.runnerUpCard.name} ({rec.runnerUpRatePct}%)
+                  </p>
+                )}
+              </div>
             ))}
           </div>
         </div>
-
-        <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="lg:col-span-8">
-            <DebtPaydownChart data={sim.trajectory} />
-          </div>
-          <div className="space-y-4 lg:col-span-4">
-            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4">
-              <div className="flex items-center justify-between text-xs font-medium text-slate-600">
-                <span>Extra Monthly Payment</span>
-                <span className="text-sm font-bold text-blue-700 tabular-nums">
-                  {fmtCurrency(activeExtra)}/mo
-                </span>
+      ) : (
+        <>
+          {/* Unified Credit Cards, Auto Loan & Monthly Payment Allocation Table */}
+          <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#171614]">
+                  Credit Cards &amp; Loans
+                </h2>
+                <p className="text-xs text-[#6d6a64]">
+                  Balances, APRs, utilization, and recommended monthly payments under your selected strategy.
+                </p>
               </div>
-              <input
-                type="range"
-                min={0}
-                max={3200}
-                step={50}
-                value={activeExtra}
-                onChange={(e) => setExtraBudget(Number(e.target.value))}
-                className="mt-3 w-full accent-blue-600"
-              />
-              <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
-                <span>Total monthly debt pay:</span>
-                <span className="font-semibold text-slate-700 tabular-nums">
-                  {fmtCurrency(sim.totalMonthlyDebtPayment)}/mo
-                </span>
-              </div>
+              <button
+                onClick={() => {
+                  setAutoDraft({
+                    lender: state.autoLoan.lender,
+                    vehicleName: state.autoLoan.vehicleName,
+                    currentBalance: state.autoLoan.currentBalance,
+                    originalAmount: state.autoLoan.originalAmount,
+                    apr: state.autoLoan.apr,
+                    monthlyPayment: state.autoLoan.monthlyPayment,
+                    dueDay: state.autoLoan.dueDay,
+                    estimatedVehicleValue: state.autoLoan.estimatedVehicleValue,
+                  });
+                  setEditingAuto((v) => !v);
+                }}
+                className="inline-flex items-center gap-1 rounded-lg border border-[#e4e1da] px-2.5 py-1 text-xs font-medium text-[#5b5853] hover:bg-[#faf9f6]"
+              >
+                <Pencil className="h-3 w-3" /> Edit Auto Loan
+              </button>
             </div>
 
-            <div className="space-y-2 rounded-xl border border-slate-200 p-4 text-xs">
-              <p className="font-semibold uppercase tracking-wider text-slate-400">
-                Payoff Order Milestones
-              </p>
-              <div className="flex justify-between py-1">
-                <span className="text-slate-600">Personal Debts Cleared</span>
-                <span className="font-semibold text-slate-900 tabular-nums">
-                  Month {sim.monthsPersonalFree}
-                </span>
-              </div>
-              <div className="flex justify-between py-1">
-                <span className="text-slate-600">Credit Cards Cleared</span>
-                <span className="font-semibold text-slate-900 tabular-nums">
-                  Month {sim.monthsCardsFree}
-                </span>
-              </div>
-              <div className="flex justify-between border-t border-slate-100 pt-2">
-                <span className="font-medium text-slate-800">Auto Loan + All Debt $0</span>
-                <span className="font-bold text-emerald-600 tabular-nums">
-                  Month {sim.monthsToDebtFree}
-                </span>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* Personal Debts (Nemica, Anup, Biswo) + Auto Loan */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        {/* Personal Debts Manager */}
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs xl:col-span-7">
-          <div className="mb-4 flex items-center justify-between">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
-                <Users className="h-5 w-5 text-amber-500" />
-                Personal Debts (People You Owe)
-              </h2>
-              <p className="text-xs text-slate-500">
-                Total owed: {fmtCurrency(summary.personalDebtTotal)} across {state.personalDebts.length}{" "}
-                people. Log partial payments anytime.
-              </p>
-            </div>
-          </div>
-
-          <div className="space-y-3">
-            {state.personalDebts.map((p) => {
-              const paid = Math.max(0, p.originalAmount - p.balance);
-              const pct = p.originalAmount > 0 ? (paid / p.originalAmount) * 100 : 100;
-              return (
-                <div
-                  key={p.id}
-                  className="rounded-xl border border-slate-200/90 bg-slate-50/50 p-4"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-base font-semibold text-slate-900">{p.personName}</h3>
-                        {p.balance <= 0 ? (
-                          <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                            Settled
-                          </span>
-                        ) : (
-                          <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-800">
-                            {p.dueNote || "0% APR"}
-                          </span>
-                        )}
-                      </div>
-                      {p.notes && <p className="mt-0.5 text-xs text-slate-500">{p.notes}</p>}
-                    </div>
-
-                    <div className="text-right">
-                      <p className="text-lg font-bold text-slate-900 tabular-nums">
-                        {fmtCurrencyExact(p.balance)}
-                      </p>
-                      <p className="text-[11px] text-slate-400 tabular-nums">
-                        of {fmtCurrency(p.originalAmount)} original
-                      </p>
-                    </div>
-                  </div>
-
-                  <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                    <div
-                      className="h-full rounded-full bg-emerald-500 transition-all"
-                      style={{ width: `${Math.min(100, pct)}%` }}
-                    />
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] text-slate-400 tabular-nums">
-                      {pct.toFixed(0)}% repaid ({fmtCurrency(paid)} paid)
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      {p.balance > 0 && (
-                        <button
-                          onClick={() => {
-                            setPayTarget({
-                              type: "personal",
-                              id: p.id,
-                              name: p.personName,
-                              balance: p.balance,
-                            });
-                            setPayAmount(String(Math.min(500, p.balance)));
-                          }}
-                          className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-700"
-                        >
-                          Record Payment
-                        </button>
-                      )}
-                      <button
-                        onClick={() => setEditingPerson(p)}
-                        className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-500 hover:bg-slate-100"
-                        title="Edit"
-                      >
-                        <Pencil className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        onClick={() => deletePersonalDebt(p.id)}
-                        className="rounded-lg border border-slate-200 bg-white p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                        title="Delete"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Auto Loan Tracker */}
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs xl:col-span-5">
-          <div className="flex items-start justify-between">
-            <div>
-              <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
-                <Car className="h-5 w-5 text-blue-600" />
-                Auto Loan
-              </h2>
-              <p className="text-xs text-slate-500">
-                {state.autoLoan.lender} • {state.autoLoan.vehicleName}
-              </p>
-            </div>
-            <button
-              onClick={() => {
-                setAutoDraft({
-                  lender: state.autoLoan.lender,
-                  vehicleName: state.autoLoan.vehicleName,
-                  currentBalance: state.autoLoan.currentBalance,
-                  originalAmount: state.autoLoan.originalAmount,
-                  apr: state.autoLoan.apr,
-                  monthlyPayment: state.autoLoan.monthlyPayment,
-                  estimatedVehicleValue: state.autoLoan.estimatedVehicleValue,
-                });
-                setEditingAuto((v) => !v);
-              }}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-50"
-            >
-              <Pencil className="h-3.5 w-3.5" /> Edit Loan
-            </button>
-          </div>
-
-          {editingAuto && autoDraft ? (
-            <form onSubmit={handleSaveAuto} className="mt-4 space-y-3 rounded-xl bg-slate-50 p-4">
-              <div className="grid grid-cols-2 gap-2.5">
-                <label className="text-xs text-slate-600">
+            {editingAuto && autoDraft && (
+              <form
+                onSubmit={handleSaveAuto}
+                className="mb-4 grid grid-cols-2 gap-2.5 rounded-lg border border-[#e4e1da] bg-[#faf9f6] p-3 sm:grid-cols-4"
+              >
+                <label className="text-xs">
                   Lender
                   <input
                     type="text"
                     value={autoDraft.lender}
                     onChange={(e) => setAutoDraft({ ...autoDraft, lender: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm"
+                    className="mt-1 w-full rounded border border-[#e4e1da] bg-white px-2 py-1 text-xs"
                   />
                 </label>
-                <label className="text-xs text-slate-600">
-                  Vehicle
-                  <input
-                    type="text"
-                    value={autoDraft.vehicleName}
-                    onChange={(e) => setAutoDraft({ ...autoDraft, vehicleName: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm"
-                  />
-                </label>
-                <label className="text-xs text-slate-600">
+                <label className="text-xs">
                   Balance ($)
                   <input
                     type="number"
@@ -433,183 +553,617 @@ export default function DebtsPage() {
                     onChange={(e) =>
                       setAutoDraft({ ...autoDraft, currentBalance: Number(e.target.value) })
                     }
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm tabular-nums"
+                    className="mt-1 w-full rounded border border-[#e4e1da] bg-white px-2 py-1 font-mono text-xs"
                   />
                 </label>
-                <label className="text-xs text-slate-600">
+                <label className="text-xs">
                   APR (%)
                   <input
                     type="number"
                     step="0.01"
                     value={autoDraft.apr}
                     onChange={(e) => setAutoDraft({ ...autoDraft, apr: Number(e.target.value) })}
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm tabular-nums"
+                    className="mt-1 w-full rounded border border-[#e4e1da] bg-white px-2 py-1 font-mono text-xs"
                   />
                 </label>
-                <label className="text-xs text-slate-600">
-                  Monthly Payment ($)
-                  <input
-                    type="number"
-                    value={autoDraft.monthlyPayment}
-                    onChange={(e) =>
-                      setAutoDraft({ ...autoDraft, monthlyPayment: Number(e.target.value) })
-                    }
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm tabular-nums"
-                  />
+                <label className="text-xs">
+                  Payment ($) &amp; Due Day
+                  <div className="mt-1 flex gap-1.5">
+                    <input
+                      type="number"
+                      value={autoDraft.monthlyPayment}
+                      onChange={(e) =>
+                        setAutoDraft({ ...autoDraft, monthlyPayment: Number(e.target.value) })
+                      }
+                      className="w-full rounded border border-[#e4e1da] bg-white px-2 py-1 font-mono text-xs"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      max={31}
+                      value={autoDraft.dueDay}
+                      onChange={(e) =>
+                        setAutoDraft({ ...autoDraft, dueDay: Number(e.target.value) })
+                      }
+                      className="w-16 rounded border border-[#e4e1da] bg-white px-2 py-1 font-mono text-xs"
+                    />
+                  </div>
                 </label>
-                <label className="text-xs text-slate-600">
-                  Est. Vehicle Value ($)
-                  <input
-                    type="number"
-                    value={autoDraft.estimatedVehicleValue}
-                    onChange={(e) =>
-                      setAutoDraft({
-                        ...autoDraft,
-                        estimatedVehicleValue: Number(e.target.value),
-                      })
-                    }
-                    className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-sm tabular-nums"
-                  />
-                </label>
-              </div>
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingAuto(false)}
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white"
-                >
-                  Save Auto Loan
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div className="mt-5 space-y-4">
-              <div className="flex items-baseline justify-between">
-                <div>
-                  <p className="text-xs text-slate-500">Remaining Principal</p>
-                  <p className="text-3xl font-bold text-slate-900 tabular-nums">
-                    {fmtCurrency(state.autoLoan.currentBalance)}
-                  </p>
+                <div className="col-span-full flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingAuto(false)}
+                    className="rounded border border-[#e4e1da] bg-white px-2.5 py-1 text-xs"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded bg-[#14533c] px-3 py-1 text-xs font-medium text-white"
+                  >
+                    Save Auto Loan
+                  </button>
                 </div>
-                <div className="text-right">
-                  <p className="text-xs text-slate-500">APR & Monthly</p>
-                  <p className="text-sm font-semibold text-slate-900 tabular-nums">
-                    {state.autoLoan.apr.toFixed(2)}% • {fmtCurrency(state.autoLoan.monthlyPayment)}/mo
-                  </p>
-                </div>
+              </form>
+            )}
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-[#e4e1da] text-[#6d6a64]">
+                  <tr>
+                    <th className="pb-2 font-medium">Account</th>
+                    <th className="pb-2 text-right font-medium">Balance</th>
+                    <th className="pb-2 text-right font-medium">APR</th>
+                    <th className="pb-2 text-right font-medium">Mo. Interest</th>
+                    <th className="pb-2 text-right font-medium">Min Pay</th>
+                    <th className="pb-2 text-right font-medium">Pay This Mo</th>
+                    <th className="pb-2 text-right font-medium">Due</th>
+                    <th className="pb-2 text-right font-medium">Util</th>
+                    <th className="pb-2 text-right font-medium">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eeebe4]">
+                  {state.creditCards.map((c) => {
+                    const util = c.creditLimit > 0 ? (c.balance / c.creditLimit) * 100 : 0;
+                    const moInt = (c.balance * (c.apr / 100)) / 12;
+                    const alloc = allocByKey.get(`card-${c.id}`);
+                    return (
+                      <tr key={c.id} className="hover:bg-[#faf9f6]">
+                        <td className="py-2.5 pr-2">
+                          <div className="font-medium text-[#171614]">
+                            {c.name}{" "}
+                            <span className="font-mono text-[11px] text-[#8f8c85]">••{c.last4}</span>
+                          </div>
+                          {alloc?.reason && (
+                            <p className="text-[11px] text-[#8f8c85]">{alloc.reason}</p>
+                          )}
+                        </td>
+                        <td className="py-2.5 text-right font-mono font-semibold tabular-nums">
+                          {fmtCurrencyExact(c.balance)}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {c.apr.toFixed(2)}%
+                        </td>
+                        <td className="py-2.5 text-right font-mono text-red-600 tabular-nums">
+                          {fmtCurrencyExact(moInt)}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {fmtCurrency(c.minPayment)}
+                        </td>
+                        <td className="py-2.5 text-right font-mono font-bold text-[#14533c] tabular-nums">
+                          {alloc ? fmtCurrency(alloc.recommendedPayment) : fmtCurrency(c.minPayment)}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">Day {c.dueDay}</td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
+                              util > 30 ? "bg-red-50 text-red-700" : "bg-emerald-50 text-emerald-700"
+                            }`}
+                          >
+                            {util.toFixed(0)}%
+                          </span>
+                        </td>
+                        <td className="py-2.5 pl-2 text-right">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              onClick={() => {
+                                setPayTarget({
+                                  type: "card",
+                                  id: c.id,
+                                  name: c.name,
+                                  balance: c.balance,
+                                });
+                                setPayAmount(String(alloc?.recommendedPayment ?? c.minPayment));
+                              }}
+                              className="rounded border border-[#e4e1da] px-2 py-1 text-[11px] font-medium hover:bg-white"
+                            >
+                              Pay
+                            </button>
+                            <button
+                              onClick={() => setEditingCard(c)}
+                              className="rounded border border-[#e4e1da] p-1 text-[#6d6a64] hover:bg-white"
+                              title="Edit card & rewards"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => deleteCard(c.id)}
+                              className="rounded border border-[#e4e1da] p-1 text-[#8f8c85] hover:text-red-600"
+                              title="Delete card"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+
+                  <tr>
+                    <td className="py-2.5 pr-2 font-medium text-[#171614]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Car className="h-3.5 w-3.5 text-[#8f8c85]" />
+                        {state.autoLoan.vehicleName} ({state.autoLoan.lender})
+                      </span>
+                    </td>
+                    <td className="py-2.5 text-right font-mono font-semibold tabular-nums">
+                      {fmtCurrencyExact(state.autoLoan.currentBalance)}
+                    </td>
+                    <td className="py-2.5 text-right font-mono tabular-nums">
+                      {state.autoLoan.apr.toFixed(2)}%
+                    </td>
+                    <td className="py-2.5 text-right font-mono text-red-600 tabular-nums">
+                      {fmtCurrencyExact(summary.monthlyAutoInterestEst)}
+                    </td>
+                    <td className="py-2.5 text-right font-mono tabular-nums">
+                      {fmtCurrency(state.autoLoan.monthlyPayment)}
+                    </td>
+                    <td className="py-2.5 text-right font-mono font-bold text-[#14533c] tabular-nums">
+                      {fmtCurrency(
+                        allocByKey.get(`auto-${state.autoLoan.id}`)?.recommendedPayment ??
+                          state.autoLoan.monthlyPayment
+                      )}
+                    </td>
+                    <td className="py-2.5 text-right font-mono tabular-nums">
+                      Day {state.autoLoan.dueDay}
+                    </td>
+                    <td className="py-2.5 text-right text-[#8f8c85]">—</td>
+                    <td className="py-2.5 pl-2 text-right">
+                      <button
+                        onClick={() => {
+                          setPayTarget({
+                            type: "auto",
+                            id: state.autoLoan.id,
+                            name: state.autoLoan.vehicleName,
+                            balance: state.autoLoan.currentBalance,
+                          });
+                          setPayAmount(String(state.autoLoan.monthlyPayment));
+                        }}
+                        className="rounded border border-[#e4e1da] px-2 py-1 text-[11px] font-medium hover:bg-[#faf9f6]"
+                      >
+                        Pay
+                      </button>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Due-Date Calendar & Personal IOUs */}
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+            {/* Due-Date Calendar & Reminders */}
+            <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-5">
+              <div className="flex items-center justify-between">
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-[#171614]">
+                  <Calendar className="h-4 w-4 text-[#6d6a64]" />
+                  Due Dates &amp; Reminders
+                </h2>
+                <span className="text-xs text-[#8f8c85]">Next 30 days</span>
               </div>
 
-              <div>
-                <div className="mb-1 flex justify-between text-xs text-slate-500 tabular-nums">
-                  <span>{autoPaidPct.toFixed(0)}% paid off</span>
-                  <span>Original {fmtCurrency(state.autoLoan.originalAmount)}</span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
+              <div className="mt-3 space-y-2">
+                {upcomingBills.slice(0, 5).map((b) => (
                   <div
-                    className="h-full rounded-full bg-blue-600"
-                    style={{ width: `${autoPaidPct}%` }}
-                  />
-                </div>
+                    key={b.id}
+                    className="flex items-center justify-between rounded-lg border border-[#eeebe4] bg-[#faf9f6] px-3 py-2 text-xs"
+                  >
+                    <div>
+                      <span className="font-medium text-[#171614]">{b.name}</span>
+                      <span
+                        className={`ml-2 text-[11px] ${
+                          b.daysUntilDue <= 7 ? "font-semibold text-red-600" : "text-[#6d6a64]"
+                        }`}
+                      >
+                        {b.daysUntilDue === 0 ? "Due today" : `in ${b.daysUntilDue}d`} ({b.dueDate})
+                      </span>
+                    </div>
+                    <span className="font-mono font-semibold tabular-nums">
+                      {fmtCurrencyExact(b.amount)}
+                    </span>
+                  </div>
+                ))}
               </div>
 
-              <div className="grid grid-cols-2 gap-3 rounded-xl bg-slate-50 p-3.5 text-xs">
+              <div className="mt-4 grid grid-cols-7 gap-1 border-t border-[#eeebe4] pt-3 text-center text-[11px]">
+                {Array.from({ length: 31 }, (_, i) => i + 1).map((day) => {
+                  const items = dueByDay.get(day);
+                  const hasDue = Boolean(items && items.length > 0);
+                  return (
+                    <div
+                      key={day}
+                      title={
+                        items
+                          ? items.map((it) => `${it.name}: ${fmtCurrency(it.amount)}`).join("\n")
+                          : `Day ${day}`
+                      }
+                      className={`rounded py-1 font-mono tabular-nums ${
+                        hasDue
+                          ? "bg-[#14533c] font-bold text-white"
+                          : "bg-[#faf9f6] text-[#8f8c85]"
+                      }`}
+                    >
+                      {day}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Personal Debts / IOUs (Whom I Owe & Who Owes Me) */}
+            <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-7">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <p className="text-slate-500">Est. Vehicle Value</p>
-                  <p className="mt-0.5 font-semibold text-slate-900 tabular-nums">
-                    {fmtCurrency(state.autoLoan.estimatedVehicleValue)}
+                  <h2 className="flex items-center gap-2 text-sm font-semibold text-[#171614]">
+                    <Users className="h-4 w-4 text-[#6d6a64]" />
+                    Personal Debts (IOUs)
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#6d6a64] tabular-nums">
+                    I owe: {fmtCurrency(summary.personalDebtTotal)} • Owed to me:{" "}
+                    {fmtCurrency(summary.personalReceivableTotal)}
                   </p>
                 </div>
-                <div>
-                  <p className="text-slate-500">Net Vehicle Equity</p>
-                  <p
-                    className={`mt-0.5 font-semibold tabular-nums ${
-                      autoEquity >= 0 ? "text-emerald-600" : "text-amber-600"
+
+                <div className="inline-flex rounded-lg border border-[#e4e1da] p-0.5 text-xs">
+                  <button
+                    onClick={() => setIouTab("owed_by_me")}
+                    className={`rounded-md px-2.5 py-1 font-medium ${
+                      iouTab === "owed_by_me" ? "bg-[#14533c] text-white" : "text-[#6d6a64]"
                     }`}
                   >
-                    {fmtCurrency(autoEquity)}
-                  </p>
+                    Whom I Owe
+                  </button>
+                  <button
+                    onClick={() => setIouTab("owed_to_me")}
+                    className={`rounded-md px-2.5 py-1 font-medium ${
+                      iouTab === "owed_to_me" ? "bg-[#14533c] text-white" : "text-[#6d6a64]"
+                    }`}
+                  >
+                    Who Owes Me
+                  </button>
                 </div>
               </div>
 
-              <button
-                onClick={() => {
-                  setPayTarget({
-                    type: "auto",
-                    id: state.autoLoan.id,
-                    name: state.autoLoan.vehicleName,
-                    balance: state.autoLoan.currentBalance,
-                  });
-                  setPayAmount(String(state.autoLoan.monthlyPayment));
-                }}
-                className="w-full rounded-xl bg-blue-600 py-2.5 text-sm font-medium text-white hover:bg-blue-700"
-              >
-                Log Auto Loan Payment
-              </button>
+              {filteredIous.length === 0 ? (
+                <div className="mt-4 rounded-lg border border-dashed border-[#e4e1da] p-6 text-center text-xs text-[#6d6a64]">
+                  No IOUs in this list. Click <strong>Add IOU</strong> above to track{" "}
+                  {iouTab === "owed_by_me" ? "money you owe someone" : "money someone owes you"}.
+                </div>
+              ) : (
+                <div className="mt-4 space-y-2.5">
+                  {filteredIous.map((p) => {
+                    const paid = Math.max(0, p.originalAmount - p.balance);
+                    const pct = p.originalAmount > 0 ? (paid / p.originalAmount) * 100 : 100;
+                    return (
+                      <div
+                        key={p.id}
+                        className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] p-3.5"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div>
+                            <span className="text-sm font-semibold text-[#171614]">
+                              {p.personName}
+                            </span>
+                            <span className="ml-2 text-xs text-[#6d6a64]">{p.dueNote}</span>
+                            {p.notes && <p className="mt-0.5 text-xs text-[#6d6a64]">{p.notes}</p>}
+                          </div>
+                          <div className="text-right font-mono tabular-nums">
+                            <p className="text-base font-bold text-[#171614]">
+                              {fmtCurrencyExact(p.balance)}
+                            </p>
+                            <p className="text-[11px] text-[#8f8c85]">
+                              of {fmtCurrency(p.originalAmount)}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#e7e4dc]">
+                          <div
+                            className="h-full rounded-full bg-emerald-600"
+                            style={{ width: `${Math.min(100, pct)}%` }}
+                          />
+                        </div>
+
+                        <div className="mt-2.5 flex items-center justify-between text-xs">
+                          <span className="text-[#6d6a64] tabular-nums">{pct.toFixed(0)}% settled</span>
+                          <div className="flex items-center gap-1.5">
+                            {p.balance > 0 && (
+                              <button
+                                onClick={() => {
+                                  setPayTarget({
+                                    type: "personal",
+                                    id: p.id,
+                                    name: p.personName,
+                                    balance: p.balance,
+                                  });
+                                  setPayAmount(String(Math.min(500, p.balance)));
+                                }}
+                                className="rounded bg-[#14533c] px-2.5 py-1 text-[11px] font-medium text-white"
+                              >
+                                {iouTab === "owed_by_me" ? "Record Payment" : "Record Received"}
+                              </button>
+                            )}
+                            <button
+                              onClick={() => setEditingPerson(p)}
+                              className="rounded border border-[#e4e1da] p-1 text-[#6d6a64] hover:bg-white"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => deletePersonalDebt(p.id)}
+                              className="rounded border border-[#e4e1da] p-1 text-[#8f8c85] hover:text-red-600"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
-          )}
-        </div>
-      </div>
-
-      {/* Payment Log History */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
-        <h2 className="flex items-center gap-2 text-base font-semibold text-slate-900">
-          <History className="h-4 w-4 text-slate-500" />
-          Recorded Debt Payments
-        </h2>
-        {state.debtPaymentLogs.length === 0 ? (
-          <p className="mt-3 text-sm text-slate-400">
-            No payments logged yet. Use &ldquo;Record Payment&rdquo; above or on Credit Cards to track paydowns.
-          </p>
-        ) : (
-          <div className="mt-3 divide-y divide-slate-100">
-            {state.debtPaymentLogs.map((log) => (
-              <div key={log.id} className="flex items-center justify-between py-2.5 text-sm">
-                <div>
-                  <p className="font-medium text-slate-900">{log.targetName}</p>
-                  <p className="text-xs text-slate-400">
-                    {log.paidAt.slice(0, 10)} • {log.targetType.toUpperCase()} • {log.note}
-                  </p>
-                </div>
-                <span className="font-semibold text-emerald-600 tabular-nums">
-                  -{fmtCurrencyExact(log.amount)}
-                </span>
-              </div>
-            ))}
           </div>
-        )}
-      </div>
 
-      {/* Edit / Add Personal Debt Modal */}
-      {editingPerson && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
+          {/* Payment Log History */}
+          <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-[#171614]">
+              <History className="h-4 w-4 text-[#6d6a64]" />
+              Recorded Debt Payments
+            </h2>
+            {state.debtPaymentLogs.length === 0 ? (
+              <p className="mt-3 text-xs text-[#8f8c85]">No recorded debt payments yet.</p>
+            ) : (
+              <div className="mt-3 divide-y divide-[#eeebe4]">
+                {state.debtPaymentLogs.map((log) => (
+                  <div key={log.id} className="flex items-center justify-between py-2 text-xs">
+                    <div>
+                      <span className="font-medium text-[#171614]">{log.targetName}</span>
+                      <span className="ml-2 text-[#8f8c85]">
+                        {log.paidAt.slice(0, 10)} • {log.note}
+                      </span>
+                    </div>
+                    <span className="font-mono font-semibold text-emerald-600 tabular-nums">
+                      -{fmtCurrencyExact(log.amount)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {/* Edit / Add Credit Card Modal */}
+      {editingCard && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
-            onSubmit={handleSavePerson}
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+            onSubmit={handleSaveCard}
+            className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-[#e4e1da] bg-white p-6 shadow-xl"
           >
-            <h3 className="text-lg font-semibold text-slate-900">
-              {editingPerson.id ? `Edit Debt — ${editingPerson.personName}` : "Add Personal Debt"}
+            <h3 className="text-lg font-semibold text-[#171614]">
+              {editingCard.id ? `Edit Credit Card — ${editingCard.name}` : "Add Credit Card"}
             </h3>
-            <div className="mt-4 space-y-3">
-              <label className="block text-xs font-medium text-slate-600">
-                Person Name
+
+            <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="text-xs font-medium text-[#5b5853]">
+                Card Name
                 <input
                   type="text"
                   required
-                  value={editingPerson.personName ?? ""}
-                  onChange={(e) =>
-                    setEditingPerson({ ...editingPerson, personName: e.target.value })
-                  }
-                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  value={editingCard.name ?? ""}
+                  onChange={(e) => setEditingCard({ ...editingCard, name: e.target.value })}
+                  className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm text-[#171614]"
                 />
               </label>
+              <label className="text-xs font-medium text-[#5b5853]">
+                Issuer &amp; Last 4
+                <div className="mt-1 flex gap-2">
+                  <input
+                    type="text"
+                    placeholder="Issuer"
+                    value={editingCard.issuer ?? ""}
+                    onChange={(e) => setEditingCard({ ...editingCard, issuer: e.target.value })}
+                    className="w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm text-[#171614]"
+                  />
+                  <input
+                    type="text"
+                    maxLength={4}
+                    placeholder="1234"
+                    value={editingCard.last4 ?? ""}
+                    onChange={(e) => setEditingCard({ ...editingCard, last4: e.target.value })}
+                    className="w-20 rounded-xl border border-[#e4e1da] px-3 py-2 font-mono text-sm text-[#171614] tabular-nums"
+                  />
+                </div>
+              </label>
+
+              <label className="text-xs font-medium text-[#5b5853]">
+                Current Balance ($)
+                <input
+                  type="number"
+                  step="0.01"
+                  required
+                  value={editingCard.balance ?? 0}
+                  onChange={(e) =>
+                    setEditingCard({ ...editingCard, balance: Number(e.target.value) })
+                  }
+                  className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
+                />
+              </label>
+              <label className="text-xs font-medium text-[#5b5853]">
+                Credit Limit ($)
+                <input
+                  type="number"
+                  step="1"
+                  required
+                  value={editingCard.creditLimit ?? 5000}
+                  onChange={(e) =>
+                    setEditingCard({ ...editingCard, creditLimit: Number(e.target.value) })
+                  }
+                  className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
+                />
+              </label>
+
+              <label className="text-xs font-medium text-[#5b5853]">
+                APR (%)
+                <input
+                  type="number"
+                  step="0.01"
+                  required
+                  value={editingCard.apr ?? 20}
+                  onChange={(e) => setEditingCard({ ...editingCard, apr: Number(e.target.value) })}
+                  className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
+                />
+              </label>
+              <label className="text-xs font-medium text-[#5b5853]">
+                Min Payment ($) &amp; Due Day
+                <div className="mt-1 flex gap-2">
+                  <input
+                    type="number"
+                    step="1"
+                    value={editingCard.minPayment ?? 50}
+                    onChange={(e) =>
+                      setEditingCard({ ...editingCard, minPayment: Number(e.target.value) })
+                    }
+                    className="w-full rounded-xl border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
+                  />
+                  <input
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={editingCard.dueDay ?? 15}
+                    onChange={(e) =>
+                      setEditingCard({ ...editingCard, dueDay: Number(e.target.value) })
+                    }
+                    className="w-20 rounded-xl border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
+                  />
+                </div>
+              </label>
+            </div>
+
+            <div className="mt-4 border-t border-[#eeebe4] pt-4">
+              <p className="text-xs font-semibold uppercase tracking-wider text-[#6d6a64]">
+                Cashback Multipliers (%)
+              </p>
+              <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {(
+                  [
+                    "groceries",
+                    "dining",
+                    "gas",
+                    "travel",
+                    "streaming",
+                    "online",
+                    "other",
+                  ] as Array<keyof CardRewards>
+                ).map((cat) => (
+                  <label key={cat} className="text-xs capitalize text-[#5b5853]">
+                    {cat}
+                    <input
+                      type="number"
+                      step="0.5"
+                      min={0}
+                      max={10}
+                      value={editingCard.rewards?.[cat] ?? 1}
+                      onChange={(e) =>
+                        setEditingCard({
+                          ...editingCard,
+                          rewards: {
+                            ...(editingCard.rewards ?? DEFAULT_REWARDS),
+                            [cat]: Number(e.target.value),
+                          },
+                        })
+                      }
+                      className="mt-1 w-full rounded-lg border border-[#e4e1da] px-2.5 py-1.5 font-mono text-sm tabular-nums"
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setEditingCard(null)}
+                className="rounded-xl border border-[#e4e1da] px-4 py-2 text-sm font-medium text-[#5b5853]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={saving}
+                className="rounded-xl bg-[#14533c] px-4 py-2 text-sm font-medium text-white hover:bg-[#114431]"
+              >
+                {saving ? "Saving..." : "Save Card"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit / Add IOU Modal */}
+      {editingPerson && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <form
+            onSubmit={handleSavePerson}
+            className="w-full max-w-md rounded-xl border border-[#e4e1da] bg-white p-5 shadow-lg"
+          >
+            <h3 className="text-base font-semibold text-[#171614]">
+              {editingPerson.id ? `Edit IOU — ${editingPerson.personName}` : "Add Personal Debt / IOU"}
+            </h3>
+            <div className="mt-4 space-y-3">
               <div className="grid grid-cols-2 gap-3">
-                <label className="block text-xs font-medium text-slate-600">
+                <label className="block text-xs font-medium text-[#5b5853]">
+                  Person Name
+                  <input
+                    type="text"
+                    required
+                    value={editingPerson.personName ?? ""}
+                    onChange={(e) =>
+                      setEditingPerson({ ...editingPerson, personName: e.target.value })
+                    }
+                    className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 text-sm"
+                  />
+                </label>
+                <label className="block text-xs font-medium text-[#5b5853]">
+                  Direction
+                  <select
+                    value={editingPerson.direction ?? "owed_by_me"}
+                    onChange={(e) =>
+                      setEditingPerson({
+                        ...editingPerson,
+                        direction: e.target.value as "owed_by_me" | "owed_to_me",
+                      })
+                    }
+                    className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 text-sm"
+                  >
+                    <option value="owed_by_me">I owe them</option>
+                    <option value="owed_to_me">They owe me</option>
+                  </select>
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <label className="block text-xs font-medium text-[#5b5853]">
                   Remaining Balance ($)
                   <input
                     type="number"
@@ -619,10 +1173,10 @@ export default function DebtsPage() {
                     onChange={(e) =>
                       setEditingPerson({ ...editingPerson, balance: Number(e.target.value) })
                     }
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                    className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
                   />
                 </label>
-                <label className="block text-xs font-medium text-slate-600">
+                <label className="block text-xs font-medium text-[#5b5853]">
                   Original Amount ($)
                   <input
                     type="number"
@@ -635,26 +1189,26 @@ export default function DebtsPage() {
                         originalAmount: Number(e.target.value),
                       })
                     }
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                    className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
                   />
                 </label>
               </div>
-              <label className="block text-xs font-medium text-slate-600">
-                Terms / Due Note
+              <label className="block text-xs font-medium text-[#5b5853]">
+                Due Note / Terms
                 <input
                   type="text"
                   value={editingPerson.dueNote ?? ""}
                   onChange={(e) => setEditingPerson({ ...editingPerson, dueNote: e.target.value })}
-                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 text-sm"
                 />
               </label>
-              <label className="block text-xs font-medium text-slate-600">
+              <label className="block text-xs font-medium text-[#5b5853]">
                 Notes
                 <input
                   type="text"
                   value={editingPerson.notes ?? ""}
                   onChange={(e) => setEditingPerson({ ...editingPerson, notes: e.target.value })}
-                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 text-sm"
                 />
               </label>
             </div>
@@ -662,14 +1216,14 @@ export default function DebtsPage() {
               <button
                 type="button"
                 onClick={() => setEditingPerson(null)}
-                className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600"
+                className="rounded-lg border border-[#e4e1da] px-3 py-1.5 text-xs font-medium text-[#5b5853]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={saving}
-                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white"
+                className="rounded-lg bg-[#14533c] px-4 py-1.5 text-xs font-medium text-white"
               >
                 Save
               </button>
@@ -680,19 +1234,19 @@ export default function DebtsPage() {
 
       {/* Record Payment Modal */}
       {payTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handlePaySubmit}
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+            className="w-full max-w-md rounded-xl border border-[#e4e1da] bg-white p-5 shadow-lg"
           >
-            <h3 className="text-lg font-semibold text-slate-900">
-              Record Payment to {payTarget.name}
+            <h3 className="text-base font-semibold text-[#171614]">
+              Record Payment — {payTarget.name}
             </h3>
-            <p className="mt-1 text-xs text-slate-500">
+            <p className="mt-1 text-xs text-[#6d6a64]">
               Remaining balance: {fmtCurrencyExact(payTarget.balance)}
             </p>
             <div className="mt-4 space-y-3">
-              <label className="block text-xs font-medium text-slate-600">
+              <label className="block text-xs font-medium text-[#5b5853]">
                 Amount ($)
                 <input
                   type="number"
@@ -700,17 +1254,17 @@ export default function DebtsPage() {
                   required
                   value={payAmount}
                   onChange={(e) => setPayAmount(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                  className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
                 />
               </label>
-              <label className="block text-xs font-medium text-slate-600">
-                Note (e.g. Zelle / Venmo / Cash)
+              <label className="block text-xs font-medium text-[#5b5853]">
+                Note
                 <input
                   type="text"
-                  placeholder="Zelle transfer"
+                  placeholder="e.g. Zelle / Venmo / Online"
                   value={payNote}
                   onChange={(e) => setPayNote(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 text-sm"
                 />
               </label>
             </div>
@@ -718,16 +1272,16 @@ export default function DebtsPage() {
               <button
                 type="button"
                 onClick={() => setPayTarget(null)}
-                className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600"
+                className="rounded-lg border border-[#e4e1da] px-3 py-1.5 text-xs font-medium text-[#5b5853]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-sm font-medium text-white"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#14533c] px-4 py-1.5 text-xs font-medium text-white"
               >
-                <CheckCircle2 className="h-4 w-4" />
+                <CheckCircle2 className="h-3.5 w-3.5" />
                 Save Payment
               </button>
             </div>
@@ -735,5 +1289,20 @@ export default function DebtsPage() {
         </div>
       )}
     </div>
+  );
+}
+
+export default function DebtsPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="space-y-4">
+          <div className="h-28 animate-pulse rounded-xl border border-[#e4e1da] bg-white" />
+          <div className="h-64 animate-pulse rounded-xl border border-[#e4e1da] bg-white" />
+        </div>
+      }
+    >
+      <DebtsContent />
+    </Suspense>
   );
 }

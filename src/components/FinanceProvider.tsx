@@ -1,13 +1,17 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useState } from "react";
-import { FinanceState } from "@/lib/types";
+import React, { createContext, useCallback, useContext, useMemo, useState } from "react";
+import { FinanceState, TimeRangeSelection, TransactionSplit } from "@/lib/types";
+import { DateRangeBounds, resolveTimeRangeBounds } from "@/lib/spending-engine";
 
 interface FinanceContextValue {
   state: FinanceState | null;
   loading: boolean;
   saving: boolean;
   error: string | null;
+  timeRange: TimeRangeSelection;
+  setTimeRange: (next: TimeRangeSelection) => void;
+  dateBounds: DateRangeBounds;
   refresh: () => Promise<void>;
   patchFinance: (payload: Record<string, unknown>) => Promise<void>;
   saveCard: (payload: Record<string, unknown>) => Promise<void>;
@@ -24,6 +28,13 @@ interface FinanceContextValue {
   deleteBankAccount: (id: number) => Promise<void>;
   addTransaction: (payload: Record<string, unknown>) => Promise<void>;
   importTransactions: (rows: Array<Record<string, unknown>>) => Promise<void>;
+  recategorizeTransaction: (
+    transactionId: number,
+    category: string,
+    alwaysRulePattern?: string | null
+  ) => Promise<void>;
+  splitTransaction: (transactionId: number, splits: TransactionSplit[]) => Promise<void>;
+  deleteCategoryRule: (ruleId: number) => Promise<void>;
   clearDummyData: () => Promise<void>;
   connectSimpleFin: (setupToken: string, clearDummy: boolean) => Promise<void>;
   exchangePlaidPublicToken: (
@@ -32,22 +43,48 @@ interface FinanceContextValue {
     clearDummy: boolean
   ) => Promise<void>;
   syncConnection: (provider: "simplefin" | "plaid", connectionId: number) => Promise<void>;
-  deleteConnection: (id: number) => Promise<void>;
+  deleteConnection: (id: number, deleteData?: boolean) => Promise<void>;
+  saveGoal: (payload: Record<string, unknown>) => Promise<void>;
+  contributeToGoal: (id: number, amount: number) => Promise<void>;
+  deleteGoal: (id: number) => Promise<void>;
+  saveHolding: (payload: Record<string, unknown>) => Promise<void>;
+  deleteHolding: (id: string) => Promise<void>;
 }
 
 const FinanceContext = createContext<FinanceContextValue | null>(null);
 
+function defaultTimeRange(refIso?: string): TimeRangeSelection {
+  const now = refIso ? new Date(`${refIso}T12:00:00`) : new Date();
+  const start = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-01`;
+  const end = refIso ?? `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  return {
+    preset: "this_month",
+    customStart: start,
+    customEnd: end,
+  };
+}
+
 export function FinanceProvider({
   initialState,
+  initialDateIso,
   children,
 }: {
   initialState: FinanceState;
+  initialDateIso?: string;
   children: React.ReactNode;
 }) {
   const [state, setState] = useState<FinanceState | null>(initialState);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [timeRange, setTimeRange] = useState<TimeRangeSelection>(() =>
+    defaultTimeRange(initialDateIso)
+  );
+
+  const dateBounds = useMemo(() => {
+    const refDate = initialDateIso ? new Date(`${initialDateIso}T12:00:00`) : new Date();
+    return resolveTimeRangeBounds(timeRange, refDate);
+  }, [timeRange, initialDateIso]);
 
   const runMutation = useCallback(async (url: string, options: RequestInit) => {
     setSaving(true);
@@ -154,6 +191,38 @@ export function FinanceProvider({
     [runMutation]
   );
 
+  const recategorizeTransaction = useCallback(
+    (transactionId: number, category: string, alwaysRulePattern?: string | null) =>
+      runMutation("/api/transactions", {
+        method: "PATCH",
+        body: JSON.stringify({
+          action: "recategorize",
+          transactionId,
+          category,
+          alwaysRulePattern: alwaysRulePattern ?? null,
+        }),
+      }),
+    [runMutation]
+  );
+
+  const splitTransaction = useCallback(
+    (transactionId: number, splits: TransactionSplit[]) =>
+      runMutation("/api/transactions", {
+        method: "PATCH",
+        body: JSON.stringify({ action: "split", transactionId, splits }),
+      }),
+    [runMutation]
+  );
+
+  const deleteCategoryRule = useCallback(
+    (ruleId: number) =>
+      runMutation("/api/transactions", {
+        method: "PATCH",
+        body: JSON.stringify({ action: "delete_rule", ruleId }),
+      }),
+    [runMutation]
+  );
+
   const clearDummyData = useCallback(
     () =>
       runMutation("/api/connections", {
@@ -201,7 +270,42 @@ export function FinanceProvider({
   );
 
   const deleteConnection = useCallback(
-    (id: number) => runMutation(`/api/connections?id=${id}`, { method: "DELETE" }),
+    (id: number, deleteData = false) =>
+      runMutation(`/api/connections?id=${id}&deleteData=${deleteData ? "true" : "false"}`, {
+        method: "DELETE",
+      }),
+    [runMutation]
+  );
+
+  const saveGoal = useCallback(
+    (payload: Record<string, unknown>) =>
+      runMutation("/api/goals", { method: "POST", body: JSON.stringify(payload) }),
+    [runMutation]
+  );
+
+  const contributeToGoal = useCallback(
+    (id: number, amount: number) =>
+      runMutation("/api/goals", {
+        method: "POST",
+        body: JSON.stringify({ action: "contribute", id, amount }),
+      }),
+    [runMutation]
+  );
+
+  const deleteGoal = useCallback(
+    (id: number) => runMutation(`/api/goals?id=${id}`, { method: "DELETE" }),
+    [runMutation]
+  );
+
+  const saveHolding = useCallback(
+    (payload: Record<string, unknown>) =>
+      runMutation("/api/investments", { method: "POST", body: JSON.stringify(payload) }),
+    [runMutation]
+  );
+
+  const deleteHolding = useCallback(
+    (id: string) =>
+      runMutation(`/api/investments?id=${encodeURIComponent(id)}`, { method: "DELETE" }),
     [runMutation]
   );
 
@@ -212,6 +316,9 @@ export function FinanceProvider({
         loading,
         saving,
         error,
+        timeRange,
+        setTimeRange,
+        dateBounds,
         refresh,
         patchFinance,
         saveCard,
@@ -223,11 +330,19 @@ export function FinanceProvider({
         deleteBankAccount,
         addTransaction,
         importTransactions,
+        recategorizeTransaction,
+        splitTransaction,
+        deleteCategoryRule,
         clearDummyData,
         connectSimpleFin,
         exchangePlaidPublicToken,
         syncConnection,
         deleteConnection,
+        saveGoal,
+        contributeToGoal,
+        deleteGoal,
+        saveHolding,
+        deleteHolding,
       }}
     >
       {children}

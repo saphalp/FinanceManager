@@ -1,36 +1,24 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { RefreshCw, Trash2, CheckCircle2, KeyRound, Eraser, AlertCircle } from "lucide-react";
+import React, { useEffect, useState } from"react";
+import {
+  RefreshCw,
+  Trash2,
+  CheckCircle2,
+  KeyRound,
+  Eraser,
+  AlertCircle,
+} from "lucide-react";
 import { useFinance } from "@/components/FinanceProvider";
+import { loadPlaidScript } from "@/lib/plaid-client";
 
-declare global {
-  interface Window {
-    Plaid?: {
-      create: (config: {
-        token: string;
-        receivedRedirectUri?: string;
-        onSuccess: (
-          publicToken: string,
-          metadata: { institution?: { name?: string } | null }
-        ) => void;
-        onExit?: (err: unknown) => void;
-      }) => { open: () => void };
-    };
-  }
-}
-
-async function loadPlaidScript(): Promise<void> {
-  if (typeof window === "undefined") return;
-  if (window.Plaid) return;
-  await new Promise<void>((resolve, reject) => {
-    const s = document.createElement("script");
-    s.src = "https://cdn.plaid.com/link/v2/stable/link-initialize.js";
-    s.async = true;
-    s.onload = () => resolve();
-    s.onerror = () => reject(new Error("Failed to load Plaid Link script"));
-    document.head.appendChild(s);
-  });
+interface IntegrationsInfo {
+  database?: { engine: string; configured: boolean; supabaseSecretConfigured: boolean };
+  bankSync?: {
+    plaidConfigured: boolean;
+    plaidEnv: string;
+    plaidRedirectUriConfigured: boolean;
+  };
 }
 
 export default function ConnectAccountsPage() {
@@ -46,22 +34,18 @@ export default function ConnectAccountsPage() {
   const [replaceDummy, setReplaceDummy] = useState(true);
   const [localMsg, setLocalMsg] = useState<string | null>(null);
   const [plaidBusy, setPlaidBusy] = useState(false);
-  const [plaidStatus, setPlaidStatus] = useState<{
-    plaidConfigured: boolean;
-    plaidEnv: string;
-    plaidRedirectUriConfigured: boolean;
-  } | null>(null);
+  const [integrations, setIntegrations] = useState<IntegrationsInfo | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   useEffect(() => {
     fetch("/api/integrations")
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
-        if (d?.bankSync) setPlaidStatus(d.bankSync);
+        if (d) setIntegrations(d as IntegrationsInfo);
       })
       .catch(() => null);
   }, []);
 
-  // Complete Plaid OAuth redirect flow if returning from bank OAuth (e.g. Chase, Capital One)
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (!window.location.search.includes("oauth_state_id=")) return;
@@ -81,7 +65,7 @@ export default function ConnectAccountsPage() {
             const instName = metadata?.institution?.name || "Connected Bank";
             await exchangePlaidPublicToken(publicToken, instName, replaceDummy);
             setLocalMsg(`Connected and synced ${instName}.`);
-            window.history.replaceState({}, "", "/connect");
+            window.history.replaceState({},"","/connect");
           },
         });
         handler.open();
@@ -97,14 +81,16 @@ export default function ConnectAccountsPage() {
 
   if (!state) return null;
 
+  const plaidStatus = integrations?.bankSync;
+
   const handlePlaidLaunch = async () => {
     setLocalMsg(null);
     setPlaidBusy(true);
     try {
       const res = await fetch("/api/connections/plaid", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "create_link_token" }),
+        method:"POST",
+        headers: {"Content-Type":"application/json" },
+        body: JSON.stringify({ action:"create_link_token" }),
       });
       const json = (await res.json()) as { linkToken?: string; error?: string };
       if (!res.ok || !json.linkToken) {
@@ -138,41 +124,53 @@ export default function ConnectAccountsPage() {
     setLocalMsg("Cleared placeholder cards, bank accounts, and sample transactions.");
   };
 
+  const handleDisconnect = async (id: number, deleteData: boolean) => {
+    await deleteConnection(id, deleteData);
+    setConfirmDeleteId(null);
+    setLocalMsg(
+      deleteData
+        ? "Disconnected institution and deleted its synced accounts and transactions."
+        : "Disconnected institution (existing synced records kept)."
+    );
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            Connect Accounts with Plaid
+          <h1 className="text-2xl font-bold tracking-tight text-[#171614]">
+            Bank Connections &amp; Trust
           </h1>
-          <p className="mt-1 text-sm text-slate-500">
-            Link your checking, savings, credit cards, and auto loan directly into your Supabase database.
+          <p className="mt-1 text-sm text-[#6d6a64]">
+            Link accounts with Plaid, manage synced data, and review security controls.
           </p>
         </div>
 
         <button
           onClick={handleClearDummy}
           disabled={saving}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[#e4e1da] bg-white px-3.5 py-2 text-xs font-medium text-[#4a4843] hover:bg-[#faf9f6]"
         >
-          <Eraser className="h-4 w-4 text-rose-600" />
+          <Eraser className="h-4 w-4 text-red-600" />
           Clear Dummy Data
         </button>
       </div>
 
       {localMsg && (
-        <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800">
+        <div className="flex items-center gap-2 rounded-xl border border-[#e4e1da] bg-white px-4 py-3 text-sm text-[#2f2d29]">
           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
           <span>{localMsg}</span>
         </div>
       )}
 
       {/* Primary Plaid Connect Panel */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
+      <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <KeyRound className="h-5 w-5 text-blue-600" />
-            <h2 className="text-base font-semibold text-slate-900">Plaid Link</h2>
+            <KeyRound className="h-5 w-5 text-[#5b5853]" />
+            <h2 className="text-base font-semibold text-[#171614]">
+              Plaid Link
+            </h2>
           </div>
 
           {plaidStatus ? (
@@ -191,12 +189,12 @@ export default function ConnectAccountsPage() {
         </div>
 
         <div className="mt-4 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-          <label className="flex items-center gap-2 text-sm text-slate-700">
+          <label className="flex items-center gap-2 text-xs text-[#4a4843]">
             <input
               type="checkbox"
               checked={replaceDummy}
               onChange={(e) => setReplaceDummy(e.target.checked)}
-              className="h-4 w-4 rounded border-slate-300 accent-blue-600"
+              className="h-4 w-4 rounded border-[#d8d4ca] accent-[#14533c]"
             />
             Automatically clear dummy sample accounts when linking your first real bank
           </label>
@@ -205,55 +203,85 @@ export default function ConnectAccountsPage() {
             type="button"
             onClick={handlePlaidLaunch}
             disabled={plaidBusy || saving || plaidStatus?.plaidConfigured === false}
-            className="inline-flex shrink-0 items-center justify-center rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+            className="inline-flex shrink-0 items-center justify-center rounded-lg bg-[#14533c] px-4 py-2 text-xs font-medium text-white hover:bg-[#114431] disabled:opacity-40"
           >
             {plaidBusy ? "Opening Plaid Link..." : "Connect Bank or Card"}
           </button>
         </div>
       </div>
 
-      {/* Active Connections */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
-        <h2 className="text-base font-semibold text-slate-900">Connected Institutions</h2>
+      {/* Connected Institutions */}
+      <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+        <h2 className="text-base font-semibold text-[#171614]">
+          Connected Institutions
+        </h2>
         {state.connections.length === 0 ? (
-          <p className="mt-3 text-sm text-slate-400">
-            No institutions linked yet. Once your Plaid keys are in <code className="font-mono text-xs">.env.local</code>, click <strong>Connect Bank or Card</strong> above.
+          <p className="mt-3 text-sm text-[#6d6a64]">
+            No institutions linked yet. Click <strong>Connect Bank or Card</strong> above to link an account.
           </p>
         ) : (
-          <div className="mt-4 divide-y divide-slate-100">
+          <div className="mt-4 divide-y divide-[#eeebe4]">
             {state.connections.map((conn) => (
-              <div key={conn.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-slate-900">{conn.label}</span>
-                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium uppercase text-slate-600">
-                      {conn.provider}
-                    </span>
+              <div key={conn.id} className="py-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-[#171614]">
+                        {conn.label}
+                      </span>
+                      <span className="rounded bg-[#f2efe8] px-2 py-0.5 text-[11px] font-medium uppercase text-[#5b5853]">
+                        {conn.provider}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#8f8c85]">
+                      Last synced:{""}
+                      {conn.lastSyncedAt ? new Date(conn.lastSyncedAt).toLocaleString() : "Never"}
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-400">
-                    Last synced:{" "}
-                    {conn.lastSyncedAt ? new Date(conn.lastSyncedAt).toLocaleString() : "Never"}
-                  </p>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => syncConnection(conn.provider, conn.id)}
+                      disabled={saving}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#e4e1da] px-3 py-1.5 text-xs font-medium text-[#4a4843] hover:bg-[#faf9f6]"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${saving ? "animate-spin" : ""}`} />
+                      Sync Now
+                    </button>
+                    <button
+                      onClick={() =>
+                        setConfirmDeleteId(confirmDeleteId === conn.id ? null : conn.id)
+                      }
+                      disabled={saving}
+                      className="inline-flex items-center gap-1 rounded-lg border border-[#e4e1da] px-2.5 py-1.5 text-xs font-medium text-red-600 hover:bg-red-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Disconnect
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => syncConnection(conn.provider, conn.id)}
-                    disabled={saving}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-                  >
-                    <RefreshCw className={`h-3.5 w-3.5 ${saving ? "animate-spin" : ""}`} />
-                    Sync Now
-                  </button>
-                  <button
-                    onClick={() => deleteConnection(conn.id)}
-                    disabled={saving}
-                    className="rounded-xl border border-slate-200 p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                    title="Disconnect"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
+                {confirmDeleteId === conn.id && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50/70 p-3 text-xs">
+                    <span className="text-red-900">
+                      Revoke Plaid link for {conn.label}?
+                    </span>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        onClick={() => handleDisconnect(conn.id, true)}
+                        className="rounded bg-red-600 px-2.5 py-1 font-medium text-white hover:bg-red-700"
+                      >
+                        Disconnect &amp; Delete Synced Data
+                      </button>
+                      <button
+                        onClick={() => handleDisconnect(conn.id, false)}
+                        className="rounded border border-[#d8d4ca] bg-white px-2.5 py-1 font-medium text-[#4a4843]"
+                      >
+                        Disconnect Only
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
           </div>

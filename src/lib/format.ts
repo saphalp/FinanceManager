@@ -133,3 +133,45 @@ function guessCategory(merchant: string): string {
   if (m.includes("amazon") || m.includes("target")) return "Shopping & Personal";
   return "Other";
 }
+
+function escapeCsvCell(val: string | number): string {
+  const s = String(val ?? "");
+  if (s.includes(",") || s.includes('"') || s.includes("\n")) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+export function transactionsToCsv(
+  transactions: Array<{
+    date: string;
+    merchant: string;
+    accountName: string;
+    category: string;
+    type: string;
+    amount: number;
+    notes: string;
+    splits?: Array<{ category: string; amount: number }> | null;
+  }>
+): string {
+  const header = ["Date", "Merchant", "Account", "Category", "Type", "Amount", "Splits", "Notes"].join(
+    ","
+  );
+  const rows = transactions.map((t) => {
+    const splitsText =
+      t.splits && t.splits.length > 0
+        ? t.splits.map((s) => `${s.category}:${s.amount.toFixed(2)}`).join("; ")
+        : "";
+    return [
+      escapeCsvCell(t.date),
+      escapeCsvCell(t.merchant),
+      escapeCsvCell(t.accountName),
+      escapeCsvCell(t.category),
+      escapeCsvCell(t.type),
+      escapeCsvCell(t.amount.toFixed(2)),
+      escapeCsvCell(splitsText),
+      escapeCsvCell(t.notes),
+    ].join(",");
+  });
+  return [header, ...rows].join("\n");
+}

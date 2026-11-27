@@ -4,13 +4,23 @@ import {
   exchangeAndSyncPlaid,
   syncPlaidConnection,
 } from "@/lib/bank-sync";
-import { clearDummySampleData } from "@/lib/db";
+import { clearDummySampleData, getConnectionsWithSecrets } from "@/lib/db";
 
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     if (body.action === "create_link_token") {
-      const linkToken = await createPlaidLinkToken();
+      let accessToken: string | undefined;
+      if (body.connectionId) {
+        const conns = await getConnectionsWithSecrets(Number(body.connectionId));
+        accessToken = conns[0]?.credentials.accessToken
+          ? String(conns[0].credentials.accessToken)
+          : undefined;
+      }
+      const linkToken = await createPlaidLinkToken({
+        accessToken,
+        investmentsOnly: Boolean(body.investmentsOnly),
+      });
       return NextResponse.json({ linkToken });
     }
     if (body.action === "exchange_public_token") {

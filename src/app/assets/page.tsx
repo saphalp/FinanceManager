@@ -1,46 +1,38 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useState } from"react";
 import {
   Landmark,
   Plus,
-  Upload,
   Pencil,
   Trash2,
   ShieldCheck,
-  Search,
 } from "lucide-react";
 import { useFinance } from "@/components/FinanceProvider";
 import { computeFinancialSummary } from "@/lib/finance-engine";
+import {
+  computeEndOfMonthForecast,
+  computeNetWorthSeries,
+  computeThirtyDayBillsTimeline,
+} from "@/lib/forecast-engine";
 import { fmtCurrency, fmtCurrencyExact } from "@/lib/format";
 import { DonutBreakdownChart, NetWorthHistoryChart } from "@/components/Charts";
-import { CsvImportModal } from "@/components/CsvImportModal";
 import { AccountType, BankAccount } from "@/lib/types";
 
 export default function AssetsPage() {
   const { state, saveBankAccount, deleteBankAccount, saving } = useFinance();
   const [editingAcc, setEditingAcc] = useState<Partial<BankAccount> | null>(null);
-  const [csvTarget, setCsvTarget] = useState<{ label: string; accountId: number | null } | null>(
-    null
-  );
-  const [txSearch, setTxSearch] = useState("");
-  const [txTypeFilter, setTxTypeFilter] = useState<"all" | "expense" | "income" | "payment">("all");
 
   const summary = useMemo(() => (state ? computeFinancialSummary(state) : null), [state]);
-
-  const filteredTx = useMemo(() => {
-    if (!state) return [];
-    const q = txSearch.toLowerCase().trim();
-    return state.transactions.filter((t) => {
-      if (txTypeFilter !== "all" && t.type !== txTypeFilter) return false;
-      if (!q) return true;
-      return (
-        t.merchant.toLowerCase().includes(q) ||
-        t.category.toLowerCase().includes(q) ||
-        t.accountName.toLowerCase().includes(q)
-      );
-    });
-  }, [state, txSearch, txTypeFilter]);
+  const forecast = useMemo(() => (state ? computeEndOfMonthForecast(state) : null), [state]);
+  const timeline = useMemo(
+    () => (state ? computeThirtyDayBillsTimeline(state) : []),
+    [state]
+  );
+  const netWorthSeries = useMemo(
+    () => (state ? computeNetWorthSeries(state) : []),
+    [state]
+  );
 
   if (!state || !summary) return null;
 
@@ -68,27 +60,15 @@ export default function AssetsPage() {
       {/* Header */}
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+          <h1 className="text-2xl font-bold tracking-tight text-[#171614]">
             Assets, Cash & Bank Accounts
           </h1>
-          <p className="mt-1 text-sm text-slate-500">
+          <p className="mt-1 text-sm text-[#6d6a64]">
             Visualize liquid cash runway, investments, bank accounts, and imported statements.
           </p>
         </div>
 
         <div className="flex flex-wrap gap-2.5">
-          <button
-            onClick={() =>
-              setCsvTarget({
-                label: state.bankAccounts[0]?.name ?? "Bank Account",
-                accountId: state.bankAccounts[0]?.id ?? null,
-              })
-            }
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            <Upload className="h-4 w-4 text-blue-600" />
-            Import Bank CSV
-          </button>
           <button
             onClick={() =>
               setEditingAcc({
@@ -101,7 +81,7 @@ export default function AssetsPage() {
                 isLiquid: true,
               })
             }
-            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-sm font-medium text-white hover:bg-slate-800"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[#14533c] px-3.5 py-2 text-sm font-medium text-white hover:bg-[#114431]"
           >
             <Plus className="h-4 w-4" />
             Add Account
@@ -111,39 +91,39 @@ export default function AssetsPage() {
 
       {/* Top KPI Cards */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Liquid Cash</p>
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Liquid Cash</p>
           <p className="mt-1.5 text-2xl font-bold text-emerald-600 tabular-nums">
             {fmtCurrency(summary.liquidCash)}
           </p>
-          <p className="mt-1 text-xs text-slate-400">Checking + High-Yield Savings</p>
+          <p className="mt-1 text-xs text-[#8f8c85]">Checking + High-Yield Savings</p>
         </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Investments & Vehicle</p>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Investments & Vehicle</p>
+          <p className="mt-1.5 text-2xl font-bold text-[#171614] tabular-nums">
             {fmtCurrency(summary.investmentAssets + summary.vehicleValue)}
           </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
+          <p className="mt-1 text-xs text-[#8f8c85] tabular-nums">
             {fmtCurrency(summary.investmentAssets)} inv • {fmtCurrency(summary.vehicleValue)} car
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Total Assets</p>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Total Assets</p>
+          <p className="mt-1.5 text-2xl font-bold text-[#171614] tabular-nums">
             {fmtCurrency(summary.totalAssets)}
           </p>
-          <p className="mt-1 text-xs text-slate-400">Across all accounts & vehicle</p>
+          <p className="mt-1 text-xs text-[#8f8c85]">Across all accounts & vehicle</p>
         </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Net Worth</p>
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Net Worth</p>
           <p
             className={`mt-1.5 text-2xl font-bold tabular-nums ${
-              summary.netWorth >= 0 ? "text-emerald-600" : "text-slate-900"
+              summary.netWorth >= 0 ? "text-emerald-600" : "text-[#171614]"
             }`}
           >
             {fmtCurrency(summary.netWorth)}
           </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
+          <p className="mt-1 text-xs text-[#8f8c85] tabular-nums">
             Assets ({fmtCurrency(summary.totalAssets)}) − Debt ({fmtCurrency(summary.totalDebt)})
           </p>
         </div>
@@ -151,41 +131,41 @@ export default function AssetsPage() {
 
       {/* Emergency Runway & Asset Mix */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs xl:col-span-6">
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-6 xl:col-span-6">
           <div className="mb-4 flex items-center justify-between">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Asset Allocation</h2>
-              <p className="text-xs text-slate-500">Liquid cash vs retirement/brokerage vs vehicle</p>
+              <h2 className="text-base font-semibold text-[#171614]">Asset Allocation</h2>
+              <p className="text-xs text-[#6d6a64]">Liquid cash vs retirement/brokerage vs vehicle</p>
             </div>
           </div>
           <DonutBreakdownChart
             centerLabel="Assets"
             centerValue={fmtCurrency(summary.totalAssets)}
             slices={[
-              { label: "Checking & Cash", value: checkingTotal, color: "#059669" },
-              { label: "High-Yield Savings", value: savingsTotal, color: "#0ea5e9" },
-              { label: "Investments", value: summary.investmentAssets, color: "#6366f1" },
-              { label: "Vehicle Value", value: summary.vehicleValue, color: "#94a3b8" },
+              { label:"Checking & Cash", value: checkingTotal, color:"#059669" },
+              { label:"High-Yield Savings", value: savingsTotal, color:"#0ea5e9" },
+              { label:"Investments", value: summary.investmentAssets, color:"#6366f1" },
+              { label:"Vehicle Value", value: summary.vehicleValue, color:"#78756e" },
             ]}
           />
 
-          <div className="mt-6 border-t border-slate-100 pt-4">
+          <div className="mt-6 border-t border-[#eeebe4] pt-4">
             <div className="flex items-center justify-between text-sm">
-              <span className="flex items-center gap-1.5 font-semibold text-slate-900">
-                <ShieldCheck className="h-4 w-4 text-blue-600" />
+              <span className="flex items-center gap-1.5 font-semibold text-[#171614]">
+                <ShieldCheck className="h-4 w-4 text-[#14533c]" />
                 Emergency Runway: {summary.runwayMonths.toFixed(1)} months
               </span>
-              <span className="text-xs text-slate-500 tabular-nums">
+              <span className="text-xs text-[#6d6a64] tabular-nums">
                 Essential burn: {fmtCurrency(summary.essentialMonthlyBurn)}/mo
               </span>
             </div>
-            <div className="mt-2.5 h-3 w-full overflow-hidden rounded-full bg-slate-100">
+            <div className="mt-2.5 h-3 w-full overflow-hidden rounded-full bg-[#f2efe8]">
               <div
-                className="h-full rounded-full bg-gradient-to-r from-blue-600 to-emerald-500 transition-all"
+                className="h-full rounded-full bg-[#14533c] transition-all"
                 style={{ width: `${runwayProgressPct}%` }}
               />
             </div>
-            <div className="mt-1.5 flex justify-between text-[11px] text-slate-400 tabular-nums">
+            <div className="mt-1.5 flex justify-between text-[11px] text-[#8f8c85] tabular-nums">
               <span>$0</span>
               <span>3 mo target: {fmtCurrency(threeMonthTarget)}</span>
               <span>6 mo target: {fmtCurrency(sixMonthTarget)}</span>
@@ -193,176 +173,195 @@ export default function AssetsPage() {
           </div>
         </div>
 
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs xl:col-span-6">
-          <h2 className="mb-1 text-base font-semibold text-slate-900">
-            Assets vs Debt Historical Progress
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-6 xl:col-span-6">
+          <h2 className="mb-1 text-base font-semibold text-[#171614]">
+            Net Worth Over Time (Assets − Debts)
           </h2>
-          <p className="mb-4 text-xs text-slate-500">
-            Monthly net worth snapshots as debt drops and liquid savings grow.
+          <p className="mb-4 text-xs text-[#6d6a64]">
+            Current month reflects live asset and debt balances ({fmtCurrency(summary.netWorth)}).
           </p>
-          <NetWorthHistoryChart snapshots={state.snapshots} />
+          <NetWorthHistoryChart snapshots={netWorthSeries} />
         </div>
       </div>
 
+      {/* End-of-Month Balance Forecast & 30-Day Bills Timeline */}
+      {forecast && (
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+          <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-5">
+            <p className="text-xs font-medium uppercase tracking-wider text-[#6d6a64]">
+              Projected End-of-Month Liquid Cash
+            </p>
+            <p
+              className={`mt-1 font-mono text-2xl font-bold tabular-nums ${
+                forecast.projectedEndOfMonthBalance >= 0
+                  ? "text-emerald-600"
+                  : "text-red-600"
+              }`}
+            >
+              {fmtCurrencyExact(forecast.projectedEndOfMonthBalance)}
+            </p>
+            <div className="mt-4 space-y-1.5 text-xs text-[#5b5853]">
+              <div className="flex justify-between">
+                <span>Current liquid cash</span>
+                <span className="font-mono tabular-nums">{fmtCurrencyExact(forecast.currentLiquidCash)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Expected remaining income</span>
+                <span className="font-mono text-emerald-600 tabular-nums">
+                  +{fmtCurrencyExact(forecast.expectedRemainingIncome)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>Upcoming bills before month-end</span>
+                <span className="font-mono text-red-600 tabular-nums">
+                  -{fmtCurrencyExact(forecast.upcomingBillsBeforeMonthEnd)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>
+                  Est. variable spend ({forecast.remainingDaysInMonth}d ×{""}
+                  {fmtCurrencyExact(forecast.dailyAvgVariableSpend)}/d)
+                </span>
+                <span className="font-mono tabular-nums">
+                  -{fmtCurrencyExact(forecast.projectedVariableSpend)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-7">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#171614]">
+                Next 30 Days Upcoming Bills Timeline
+              </h2>
+              <span className="font-mono text-xs text-[#6d6a64] tabular-nums">
+                Total:{""}
+                {fmtCurrencyExact(
+                  timeline.length > 0 ? timeline[timeline.length - 1].cumulativeOutflow : 0
+                )}
+              </span>
+            </div>
+            {timeline.length === 0 ? (
+              <p className="text-xs text-[#6d6a64]">No scheduled bills or recurring items due in the next 30 days.</p>
+            ) : (
+              <div className="max-h-56 overflow-y-auto divide-y divide-[#eeebe4] text-xs">
+                {timeline.map((b) => (
+                  <div key={b.id} className="flex items-center justify-between py-2">
+                    <div>
+                      <span className="font-medium text-[#171614]">{b.name}</span>
+                      <span className="ml-2 rounded bg-[#f2efe8] px-1.5 py-0.5 text-[10px] text-[#5b5853]">
+                        {b.kind}
+                      </span>
+                      <span className="ml-2 font-mono text-[11px] text-[#8f8c85]">
+                        {b.date} ({b.daysUntilDue === 0 ? "today" : `in ${b.daysUntilDue}d`})
+                      </span>
+                    </div>
+                    <div className="text-right font-mono tabular-nums">
+                      <span className="font-semibold text-[#171614]">
+                        {fmtCurrencyExact(b.amount)}
+                      </span>
+                      <span className="ml-2 text-[11px] text-[#8f8c85]">
+                        cum {fmtCurrency(b.cumulativeOutflow)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Bank Accounts List */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
-        <h2 className="mb-4 flex items-center gap-2 text-base font-semibold text-slate-900">
-          <Landmark className="h-5 w-5 text-slate-600" />
+      <div className="rounded-xl border border-[#e4e1da] bg-white p-6">
+        <h2 className="mb-4 flex items-center gap-2 text-base font-semibold text-[#171614]">
+          <Landmark className="h-5 w-5 text-[#5b5853]" />
           Connected Accounts
         </h2>
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
           {state.bankAccounts.map((acc) => (
             <div
               key={acc.id}
-              className="flex flex-col justify-between rounded-xl border border-slate-200/90 bg-slate-50/50 p-4"
+              className="flex flex-col justify-between rounded-xl border border-[#e4e1da] bg-[#faf9f6] p-4"
             >
               <div>
                 <div className="flex items-start justify-between">
                   <div>
-                    <span className="rounded-md bg-white px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500 border border-slate-200">
+                    <span className="rounded-md bg-white px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[#6d6a64] border border-[#e4e1da]">
                       {acc.accountType}
                     </span>
-                    <h3 className="mt-2 text-base font-semibold text-slate-900">{acc.name}</h3>
-                    <p className="text-xs text-slate-500">
+                    <h3 className="mt-2 text-base font-semibold text-[#171614]">{acc.name}</h3>
+                    <p className="text-xs text-[#6d6a64]">
                       {acc.institution} •••• {acc.last4} • {acc.apy}% APY
                     </p>
                   </div>
                   <div className="flex gap-1">
                     <button
                       onClick={() => setEditingAcc(acc)}
-                      className="rounded-lg p-1.5 text-slate-400 hover:bg-white hover:text-slate-700"
+                      className="rounded-lg p-1.5 text-[#8f8c85] hover:bg-white hover:text-[#4a4843]"
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </button>
                     <button
                       onClick={() => deleteBankAccount(acc.id)}
-                      className="rounded-lg p-1.5 text-slate-300 hover:bg-rose-50 hover:text-rose-600"
+                      className="rounded-lg p-1.5 text-[#b5b2aa] hover:bg-rose-50 hover:text-rose-600"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
-                <p className="mt-3 text-2xl font-bold text-slate-900 tabular-nums">
+                <p className="mt-3 text-2xl font-bold text-[#171614] tabular-nums">
                   {fmtCurrencyExact(acc.balance)}
+                </p>
+                <p className="mt-1 text-[11px] text-[#8f8c85]">
+                  Last synced:{""}
+                  {acc.lastSyncedAt ? new Date(acc.lastSyncedAt).toLocaleString() : "Manual entry"}
                 </p>
               </div>
 
-              <div className="mt-4 flex items-center justify-between border-t border-slate-200/70 pt-3 text-xs">
-                <span className="text-slate-500">
+              <div className="mt-4 flex items-center justify-between border-t border-[#e4e1da] pt-3 text-xs">
+                <span className="text-[#6d6a64]">
                   {acc.isLiquid ? "Included in Runway" : "Long-term Asset"}
                 </span>
-                <button
-                  onClick={() => setCsvTarget({ label: acc.name, accountId: acc.id })}
-                  className="font-medium text-blue-600 hover:underline"
-                >
-                  Import CSV
-                </button>
               </div>
             </div>
           ))}
         </div>
       </div>
 
-      {/* Transactions Ledger */}
-      <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
-        <div className="mb-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-          <h2 className="text-base font-semibold text-slate-900">Transactions Ledger</h2>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
-              <Search className="absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search merchant or category..."
-                value={txSearch}
-                onChange={(e) => setTxSearch(e.target.value)}
-                className="rounded-xl border border-slate-200 bg-slate-50 py-1.5 pl-8 pr-3 text-xs focus:border-blue-500 focus:bg-white focus:outline-none"
-              />
-            </div>
-            <select
-              value={txTypeFilter}
-              onChange={(e) =>
-                setTxTypeFilter(e.target.value as "all" | "expense" | "income" | "payment")
-              }
-              className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
-            >
-              <option value="all">All Types</option>
-              <option value="expense">Expenses</option>
-              <option value="payment">Debt Payments</option>
-              <option value="income">Income</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="border-b border-slate-200 text-xs text-slate-500">
-              <tr>
-                <th className="pb-2.5 font-medium">Date</th>
-                <th className="pb-2.5 font-medium">Merchant</th>
-                <th className="pb-2.5 font-medium">Account / Card</th>
-                <th className="pb-2.5 font-medium">Category</th>
-                <th className="pb-2.5 text-right font-medium">Amount</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {filteredTx.map((tx) => (
-                <tr key={tx.id}>
-                  <td className="py-2.5 text-xs text-slate-500 tabular-nums">{tx.date}</td>
-                  <td className="py-2.5 font-medium text-slate-900">{tx.merchant}</td>
-                  <td className="py-2.5 text-xs text-slate-500">{tx.accountName}</td>
-                  <td className="py-2.5 text-xs text-slate-500">{tx.category}</td>
-                  <td
-                    className={`py-2.5 text-right font-semibold tabular-nums ${
-                      tx.type === "income"
-                        ? "text-emerald-600"
-                        : tx.type === "payment"
-                        ? "text-blue-600"
-                        : "text-slate-900"
-                    }`}
-                  >
-                    {tx.type === "income" ? "+" : "-"}
-                    {fmtCurrencyExact(tx.amount)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
       {/* Add / Edit Account Modal */}
       {editingAcc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
           <form
             onSubmit={handleSaveAccount}
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+            className="w-full max-w-md rounded-xl border border-[#e4e1da] bg-white p-6 shadow-xl"
           >
-            <h3 className="text-lg font-semibold text-slate-900">
+            <h3 className="text-lg font-semibold text-[#171614]">
               {editingAcc.id ? "Edit Bank Account" : "Add Bank Account"}
             </h3>
             <div className="mt-4 space-y-3">
-              <label className="block text-xs font-medium text-slate-600">
+              <label className="block text-xs font-medium text-[#5b5853]">
                 Account Name
                 <input
                   type="text"
                   required
                   value={editingAcc.name ?? ""}
                   onChange={(e) => setEditingAcc({ ...editingAcc, name: e.target.value })}
-                  className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                  className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm"
                 />
               </label>
               <div className="grid grid-cols-2 gap-3">
-                <label className="block text-xs font-medium text-slate-600">
+                <label className="block text-xs font-medium text-[#5b5853]">
                   Institution
                   <input
                     type="text"
                     required
                     value={editingAcc.institution ?? ""}
                     onChange={(e) => setEditingAcc({ ...editingAcc, institution: e.target.value })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm"
                   />
                 </label>
-                <label className="block text-xs font-medium text-slate-600">
+                <label className="block text-xs font-medium text-[#5b5853]">
                   Account Type
                   <select
                     value={editingAcc.accountType ?? "checking"}
@@ -374,7 +373,7 @@ export default function AssetsPage() {
                         isLiquid: t !== "investment",
                       });
                     }}
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm"
+                    className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm"
                   >
                     <option value="checking">Checking</option>
                     <option value="savings">High-Yield Savings</option>
@@ -384,7 +383,7 @@ export default function AssetsPage() {
                 </label>
               </div>
               <div className="grid grid-cols-3 gap-3">
-                <label className="block text-xs font-medium text-slate-600">
+                <label className="block text-xs font-medium text-[#5b5853]">
                   Balance ($)
                   <input
                     type="number"
@@ -394,31 +393,31 @@ export default function AssetsPage() {
                     onChange={(e) =>
                       setEditingAcc({ ...editingAcc, balance: Number(e.target.value) })
                     }
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                    className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm tabular-nums"
                   />
                 </label>
-                <label className="block text-xs font-medium text-slate-600">
+                <label className="block text-xs font-medium text-[#5b5853]">
                   APY (%)
                   <input
                     type="number"
                     step="0.01"
                     value={editingAcc.apy ?? 0}
                     onChange={(e) => setEditingAcc({ ...editingAcc, apy: Number(e.target.value) })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                    className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm tabular-nums"
                   />
                 </label>
-                <label className="block text-xs font-medium text-slate-600">
+                <label className="block text-xs font-medium text-[#5b5853]">
                   Last 4
                   <input
                     type="text"
                     maxLength={4}
                     value={editingAcc.last4 ?? ""}
                     onChange={(e) => setEditingAcc({ ...editingAcc, last4: e.target.value })}
-                    className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                    className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm tabular-nums"
                   />
                 </label>
               </div>
-              <label className="flex items-center gap-2 text-xs text-slate-600">
+              <label className="flex items-center gap-2 text-xs text-[#5b5853]">
                 <input
                   type="checkbox"
                   checked={editingAcc.isLiquid ?? true}
@@ -431,14 +430,14 @@ export default function AssetsPage() {
               <button
                 type="button"
                 onClick={() => setEditingAcc(null)}
-                className="rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-600"
+                className="rounded-xl border border-[#e4e1da] px-4 py-2 text-sm font-medium text-[#5b5853]"
               >
                 Cancel
               </button>
               <button
                 type="submit"
                 disabled={saving}
-                className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white"
+                className="rounded-xl bg-[#14533c] px-4 py-2 text-sm font-medium text-white"
               >
                 Save Account
               </button>
@@ -447,14 +446,6 @@ export default function AssetsPage() {
         </div>
       )}
 
-      {csvTarget && (
-        <CsvImportModal
-          open={true}
-          onClose={() => setCsvTarget(null)}
-          targetLabel={csvTarget.label}
-          accountId={csvTarget.accountId}
-        />
-      )}
     </div>
   );
 }

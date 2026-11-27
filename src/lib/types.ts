@@ -107,6 +107,7 @@ export interface PersonalDebt {
   dueNote: string;
   priority: number;
   notes: string;
+  direction?: "owed_by_me" | "owed_to_me";
   updatedAt: string;
 }
 
@@ -135,12 +136,71 @@ export interface BankAccount {
   lastSyncedAt: string | null;
 }
 
+export type SecurityType =
+  | "equity"
+  | "etf"
+  | "mutual fund"
+  | "cash"
+  | "cryptocurrency"
+  | "fixed income"
+  | "derivative"
+  | "other";
+
+export interface InvestmentHolding {
+  id: string;
+  accountName: string;
+  institution: string;
+  ticker: string;
+  name: string;
+  securityType: SecurityType;
+  quantity: number;
+  price: number;
+  value: number;
+  costBasis: number | null;
+  source: "plaid" | "manual";
+  connectionId?: number;
+  updatedAt: string;
+}
+
+export interface InvestmentTransaction {
+  id: string;
+  accountName: string;
+  date: string;
+  ticker: string;
+  name: string;
+  type: string;
+  quantity: number;
+  price: number;
+  amount: number;
+}
+
 export interface ConnectionRecord {
   id: number;
   provider: "simplefin" | "plaid";
   label: string;
   lastSyncedAt: string | null;
   status: string;
+  createdAt: string;
+  investmentsStatus?: "synced" | "consent_required" | "unsupported" | "not_checked";
+}
+
+export type TimeRangePreset = "this_month" | "last_30_days" | "ytd" | "custom";
+
+export interface TimeRangeSelection {
+  preset: TimeRangePreset;
+  customStart: string;
+  customEnd: string;
+}
+
+export interface TransactionSplit {
+  category: string;
+  amount: number;
+}
+
+export interface CategoryRule {
+  id: number;
+  merchantPattern: string;
+  category: string;
   createdAt: string;
 }
 
@@ -155,6 +215,7 @@ export interface Transaction {
   amount: number;
   type: "expense" | "income" | "payment";
   notes: string;
+  splits?: TransactionSplit[] | null;
 }
 
 export interface BudgetItem {
@@ -163,6 +224,18 @@ export interface BudgetItem {
   monthlyLimit: number;
   isEssential: boolean;
   spendCategory: SpendCategory;
+  rollover?: boolean;
+}
+
+export interface SavingsGoal {
+  id: number;
+  name: string;
+  targetAmount: number;
+  currentAmount: number;
+  targetDate: string | null;
+  monthlyContribution: number;
+  notes: string;
+  updatedAt: string;
 }
 
 export interface MonthlySnapshot {
@@ -184,6 +257,10 @@ export interface FinanceState {
   bankAccounts: BankAccount[];
   transactions: Transaction[];
   budgets: BudgetItem[];
+  goals: SavingsGoal[];
   snapshots: MonthlySnapshot[];
   connections: ConnectionRecord[];
+  categoryRules: CategoryRule[];
+  investmentHoldings?: InvestmentHolding[];
+  investmentTransactions?: InvestmentTransaction[];
 }

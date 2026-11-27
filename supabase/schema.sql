@@ -55,8 +55,11 @@ CREATE TABLE IF NOT EXISTS personal_debts (
   due_note TEXT NOT NULL DEFAULT '',
   priority INTEGER NOT NULL DEFAULT 1,
   notes TEXT NOT NULL DEFAULT '',
+  direction TEXT NOT NULL DEFAULT 'owed_by_me',
   updated_at TEXT NOT NULL
 );
+
+ALTER TABLE personal_debts ADD COLUMN IF NOT EXISTS direction TEXT NOT NULL DEFAULT 'owed_by_me';
 
 CREATE TABLE IF NOT EXISTS debt_payment_logs (
   id SERIAL PRIMARY KEY,
@@ -93,7 +96,19 @@ CREATE TABLE IF NOT EXISTS transactions (
   category TEXT NOT NULL,
   amount DOUBLE PRECISION NOT NULL,
   type TEXT NOT NULL,
-  notes TEXT NOT NULL DEFAULT ''
+  notes TEXT NOT NULL DEFAULT '',
+  splits_json TEXT,
+  tags_json TEXT
+);
+
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS splits_json TEXT;
+ALTER TABLE transactions ADD COLUMN IF NOT EXISTS tags_json TEXT;
+
+CREATE TABLE IF NOT EXISTS category_rules (
+  id SERIAL PRIMARY KEY,
+  merchant_pattern TEXT NOT NULL UNIQUE,
+  category TEXT NOT NULL,
+  created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS budgets (
@@ -101,7 +116,21 @@ CREATE TABLE IF NOT EXISTS budgets (
   category TEXT NOT NULL,
   monthly_limit DOUBLE PRECISION NOT NULL,
   is_essential BOOLEAN NOT NULL DEFAULT TRUE,
-  spend_category TEXT NOT NULL DEFAULT 'other'
+  spend_category TEXT NOT NULL DEFAULT 'other',
+  rollover BOOLEAN NOT NULL DEFAULT FALSE
+);
+
+ALTER TABLE budgets ADD COLUMN IF NOT EXISTS rollover BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS goals (
+  id SERIAL PRIMARY KEY,
+  name TEXT NOT NULL,
+  target_amount DOUBLE PRECISION NOT NULL,
+  current_amount DOUBLE PRECISION NOT NULL DEFAULT 0,
+  target_date TEXT,
+  monthly_contribution DOUBLE PRECISION NOT NULL DEFAULT 0,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS monthly_snapshots (

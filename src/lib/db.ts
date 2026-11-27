@@ -1,22 +1,35 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { calculateLouisianaSinglePaycheck } from "./tax";
+import { normalizeMerchantKey } from "./spending-engine";
+import {
+  classifyExpenseTransaction,
+  trainCategoryClassifier,
+  type TrainedCategoryModel,
+} from "./category-model";
 import {
   AccountType,
   AutoLoan,
   BankAccount,
   BudgetItem,
   CardRewards,
+  CategoryRule,
   ConnectionRecord,
   CreditCard,
   DebtPaymentLog,
   FinanceState,
+  InvestmentHolding,
+  InvestmentTransaction,
   MonthlySnapshot,
   PayFrequency,
   PersonalDebt,
+  SavingsGoal,
+  SecurityType,
   SpendCategory,
   TaxSettings,
   Transaction,
+  TransactionSplit,
 } from "./types";
+import { normalizeSecurityType } from "./investments-engine";
 
 declare global {
   var __supabaseClient: SupabaseClient | undefined;
@@ -112,7 +125,7 @@ async function seedInitialData(supabase: SupabaseClient): Promise<void> {
         online: 1,
         other: 1,
       }),
-      color: "#0f172a",
+      color: "#14533c",
       connection_status: "manual",
       last_synced_at: now,
       notes: "Highest APR — Priority #1 in Avalanche plan.",
@@ -331,6 +344,42 @@ async function ensureReady(): Promise<SupabaseClient> {
   return supabase;
 }
 
+function mapTransactionRow(t: {
+  id: number;
+  account_id: number | null;
+  card_id: number | null;
+  account_name: string;
+  date: string;
+  merchant: string;
+  category: string;
+  amount: number | string;
+  type: "expense" | "income" | "payment";
+  notes: string | null;
+  splits_json?: string | null;
+}): Transaction {
+  let splits: TransactionSplit[] | null = null;
+  if (t.splits_json) {
+    try {
+      splits = JSON.parse(t.splits_json) as TransactionSplit[];
+    } catch {
+      splits = null;
+    }
+  }
+  return {
+    id: t.id,
+    accountId: t.account_id,
+    cardId: t.card_id,
+    accountName: t.account_name,
+    date: t.date,
+    merchant: t.merchant,
+    category: t.category,
+    amount: Number(t.amount),
+    type: t.type,
+    notes: t.notes ?? "",
+    splits,
+  };
+}
+
 export async function getFinanceState(): Promise<FinanceState> {
   const supabase = await ensureReady();
 
@@ -345,6 +394,8 @@ export async function getFinanceState(): Promise<FinanceState> {
     budgetsRes,
     snapsRes,
     connsRes,
+    rulesRes,
+    goalsRes,
   ] = await Promise.all([
     supabase.from("tax_settings").select("*").eq("id", 1).single(),
     supabase.from("credit_cards").select("*").order("apr", { ascending: false }).order("id", { ascending: true }),
@@ -352,10 +403,15 @@ export async function getFinanceState(): Promise<FinanceState> {
     supabase.from("personal_debts").select("*").order("priority", { ascending: true }).order("balance", { ascending: false }),
     supabase.from("debt_payment_logs").select("*").order("id", { ascending: false }).limit(40),
     supabase.from("bank_accounts").select("*").order("is_liquid", { ascending: false }).order("balance", { ascending: false }),
-    supabase.from("transactions").select("*").order("date", { ascending: false }).order("id", { ascending: false }).limit(80),
+    supabase.from("transactions").select("*").order("date", { ascending: false }).order("id", { ascending: false }).limit(2000),
     supabase.from("budgets").select("*").order("is_essential", { ascending: false }).order("monthly_limit", { ascending: false }),
     supabase.from("monthly_snapshots").select("*").order("id", { ascending: true }),
-    supabase.from("connections").select("id, provider, label, last_synced_at, status, created_at").order("id", { ascending: false }),
+    supabase
+      .from("connections")
+      .select("id, provider, label, credentials_json, last_synced_at, status, created_at")
+      .order("id", { ascending: false }),
+    supabase.from("category_rules").select("*").order("id", { ascending: false }),
+    supabase.from("goals").select("*").order("id", { ascending: true }),
   ]);
 
   throwIfError(taxRes.error, "Fetch tax_settings");
@@ -368,6 +424,12 @@ export async function getFinanceState(): Promise<FinanceState> {
   throwIfError(budgetsRes.error, "Fetch budgets");
   throwIfError(snapsRes.error, "Fetch monthly_snapshots");
   throwIfError(connsRes.error, "Fetch connections");
+  if (rulesRes.error && rulesRes.error.code !== "42P01" && rulesRes.error.code !== "PGRST205") {
+    throwIfError(rulesRes.error, "Fetch category_rules");
+  }
+  if (goalsRes.error && goalsRes.error.code !== "42P01" && goalsRes.error.code !== "PGRST205") {
+    throwIfError(goalsRes.error, "Fetch goals");
+  }
 
   const taxRow = taxRes.data;
   const taxSettings: TaxSettings = {
@@ -440,6 +502,7 @@ export async function getFinanceState(): Promise<FinanceState> {
     dueNote: p.due_note,
     priority: p.priority,
     notes: p.notes,
+    direction: (p.direction as "owed_by_me" | "owed_to_me") ?? "owed_by_me",
     updatedAt: p.updated_at,
   }));
 
@@ -466,18 +529,44 @@ export async function getFinanceState(): Promise<FinanceState> {
     lastSyncedAt: a.last_synced_at,
   }));
 
-  const transactions: Transaction[] = (txRes.data ?? []).map((t) => ({
-    id: t.id,
-    accountId: t.account_id,
-    cardId: t.card_id,
-    accountName: t.account_name,
-    date: t.date,
-    merchant: t.merchant,
-    category: t.category,
-    amount: Number(t.amount),
-    type: t.type,
-    notes: t.notes,
-  }));
+  let transactions: Transaction[] = (txRes.data ?? []).map(mapTransactionRow);
+
+  // Reconcile orphaned generic "Credit Card" transactions to a renamed/synced card when unambiguous
+  const isGenericCreditCardName = (name: string) =>
+    name.trim().toLowerCase() === "credit card";
+  const hasGenericCardTx = transactions.some((t) => isGenericCreditCardName(t.accountName));
+  const hasCardNamedCreditCard = creditCards.some((c) => isGenericCreditCardName(c.name));
+  if (hasGenericCardTx && !hasCardNamedCreditCard) {
+    const cardsWithZeroTx = creditCards.filter(
+      (c) => !transactions.some((t) => t.accountName === c.name || t.cardId === c.id)
+    );
+    const syncedCardsWithZeroTx = cardsWithZeroTx.filter(
+      (c) => c.connectionStatus !== "manual"
+    );
+    const nonManualCards = creditCards.filter((c) => c.connectionStatus !== "manual");
+    const targetCard =
+      syncedCardsWithZeroTx.length === 1
+        ? syncedCardsWithZeroTx[0]
+        : nonManualCards.length === 1
+        ? nonManualCards[0]
+        : cardsWithZeroTx.length === 1
+        ? cardsWithZeroTx[0]
+        : creditCards.length === 1
+        ? creditCards[0]
+        : null;
+
+    if (targetCard) {
+      await supabase
+        .from("transactions")
+        .update({ account_name: targetCard.name, card_id: targetCard.id })
+        .ilike("account_name", "credit card");
+      transactions = transactions.map((t) =>
+        isGenericCreditCardName(t.accountName)
+          ? { ...t, accountName: targetCard.name, cardId: targetCard.id }
+          : t
+      );
+    }
+  }
 
   const budgets: BudgetItem[] = (budgetsRes.data ?? []).map((b) => ({
     id: b.id,
@@ -485,6 +574,18 @@ export async function getFinanceState(): Promise<FinanceState> {
     monthlyLimit: Number(b.monthly_limit),
     isEssential: Boolean(b.is_essential),
     spendCategory: b.spend_category as SpendCategory,
+    rollover: Boolean(b.rollover ?? false),
+  }));
+
+  const goals: SavingsGoal[] = (goalsRes.data ?? []).map((g) => ({
+    id: g.id,
+    name: g.name,
+    targetAmount: Number(g.target_amount),
+    currentAmount: Number(g.current_amount),
+    targetDate: g.target_date ?? null,
+    monthlyContribution: Number(g.monthly_contribution ?? 0),
+    notes: g.notes ?? "",
+    updatedAt: g.updated_at,
   }));
 
   const snapshots: MonthlySnapshot[] = (snapsRes.data ?? []).map((s) => ({
@@ -496,13 +597,52 @@ export async function getFinanceState(): Promise<FinanceState> {
     netWorth: Number(s.net_worth),
   }));
 
-  const connections: ConnectionRecord[] = (connsRes.data ?? []).map((c) => ({
-    id: c.id,
-    provider: c.provider,
-    label: c.label,
-    lastSyncedAt: c.last_synced_at,
-    status: c.status,
-    createdAt: c.created_at,
+  const investmentHoldings: InvestmentHolding[] = [];
+  const investmentTransactions: InvestmentTransaction[] = [];
+  const connections: ConnectionRecord[] = [];
+
+  for (const c of connsRes.data ?? []) {
+    let creds: Record<string, unknown> = {};
+    try {
+      creds = c.credentials_json ? (JSON.parse(c.credentials_json) as Record<string, unknown>) : {};
+    } catch {
+      creds = {};
+    }
+
+    if (Array.isArray(creds.investmentHoldings)) {
+      for (const h of creds.investmentHoldings as InvestmentHolding[]) {
+        investmentHoldings.push(h);
+      }
+    }
+    if (Array.isArray(creds.investmentTransactions)) {
+      for (const itx of creds.investmentTransactions as InvestmentTransaction[]) {
+        investmentTransactions.push(itx);
+      }
+    }
+
+    if (c.provider === "manual_portfolio") {
+      continue;
+    }
+
+    const invStatus = creds.investmentsStatus as ConnectionRecord["investmentsStatus"] | undefined;
+    connections.push({
+      id: c.id,
+      provider: c.provider,
+      label: c.label,
+      lastSyncedAt: c.last_synced_at,
+      status: c.status,
+      createdAt: c.created_at,
+      ...(invStatus ? { investmentsStatus: invStatus } : {}),
+    });
+  }
+
+  investmentTransactions.sort((a, b) => b.date.localeCompare(a.date));
+
+  const categoryRules: CategoryRule[] = (rulesRes.data ?? []).map((r) => ({
+    id: r.id,
+    merchantPattern: r.merchant_pattern,
+    category: r.category,
+    createdAt: r.created_at,
   }));
 
   return {
@@ -515,8 +655,12 @@ export async function getFinanceState(): Promise<FinanceState> {
     bankAccounts,
     transactions,
     budgets,
+    goals,
     snapshots,
     connections,
+    categoryRules,
+    investmentHoldings,
+    investmentTransactions,
   };
 }
 
@@ -562,10 +706,11 @@ export async function upsertCreditCard(
       .eq("id", card.id)
       .maybeSingle();
     if (existing) {
+      const nextName = card.name ?? existing.name;
       const { error } = await supabase
         .from("credit_cards")
         .update({
-          name: card.name ?? existing.name,
+          name: nextName,
           issuer: card.issuer ?? existing.issuer,
           last4: card.last4 ?? existing.last4,
           balance: card.balance ?? existing.balance,
@@ -582,6 +727,17 @@ export async function upsertCreditCard(
         })
         .eq("id", card.id);
       throwIfError(error, "Update credit_card");
+
+      if (nextName !== existing.name) {
+        await supabase
+          .from("transactions")
+          .update({ account_name: nextName, card_id: card.id })
+          .eq("account_name", existing.name);
+        await supabase
+          .from("transactions")
+          .update({ account_name: nextName })
+          .eq("card_id", card.id);
+      }
     }
   } else {
     const { error } = await supabase.from("credit_cards").insert({
@@ -646,23 +802,27 @@ export async function upsertPersonalDebt(
       .eq("id", debt.id)
       .maybeSingle();
     if (existing) {
+      const payload: Record<string, unknown> = {
+        person_name: debt.personName ?? existing.person_name,
+        balance: debt.balance ?? existing.balance,
+        original_amount: debt.originalAmount ?? existing.original_amount,
+        due_note: debt.dueNote ?? existing.due_note,
+        priority: debt.priority ?? existing.priority,
+        notes: debt.notes ?? existing.notes,
+        updated_at: now,
+      };
+      if (debt.direction !== undefined || "direction" in existing) {
+        payload.direction = debt.direction ?? existing.direction ?? "owed_by_me";
+      }
       const { error } = await supabase
         .from("personal_debts")
-        .update({
-          person_name: debt.personName ?? existing.person_name,
-          balance: debt.balance ?? existing.balance,
-          original_amount: debt.originalAmount ?? existing.original_amount,
-          due_note: debt.dueNote ?? existing.due_note,
-          priority: debt.priority ?? existing.priority,
-          notes: debt.notes ?? existing.notes,
-          updated_at: now,
-        })
+        .update(payload)
         .eq("id", debt.id);
       throwIfError(error, "Update personal_debt");
     }
   } else {
     const bal = debt.balance ?? 0;
-    const { error } = await supabase.from("personal_debts").insert({
+    const payload: Record<string, unknown> = {
       person_name: debt.personName ?? "Person",
       balance: bal,
       original_amount: debt.originalAmount ?? bal,
@@ -670,7 +830,11 @@ export async function upsertPersonalDebt(
       priority: debt.priority ?? 5,
       notes: debt.notes ?? "",
       updated_at: now,
-    });
+    };
+    if (debt.direction !== undefined) {
+      payload.direction = debt.direction;
+    }
+    const { error } = await supabase.from("personal_debts").insert(payload);
     throwIfError(error, "Insert personal_debt");
   }
   return getFinanceState();
@@ -782,10 +946,11 @@ export async function upsertBankAccount(
       .eq("id", acc.id)
       .maybeSingle();
     if (existing) {
+      const nextName = acc.name ?? existing.name;
       const { error } = await supabase
         .from("bank_accounts")
         .update({
-          name: acc.name ?? existing.name,
+          name: nextName,
           institution: acc.institution ?? existing.institution,
           account_type: acc.accountType ?? existing.account_type,
           last4: acc.last4 ?? existing.last4,
@@ -797,6 +962,17 @@ export async function upsertBankAccount(
         })
         .eq("id", acc.id);
       throwIfError(error, "Update bank_account");
+
+      if (nextName !== existing.name) {
+        await supabase
+          .from("transactions")
+          .update({ account_name: nextName, account_id: acc.id })
+          .eq("account_name", existing.name);
+        await supabase
+          .from("transactions")
+          .update({ account_name: nextName })
+          .eq("account_id", acc.id);
+      }
     }
   } else {
     const acctType = acc.accountType ?? "checking";
@@ -825,15 +1001,66 @@ export async function deleteBankAccount(id: number): Promise<FinanceState> {
   return getFinanceState();
 }
 
+async function fetchCategoryRules(supabase: SupabaseClient): Promise<CategoryRule[]> {
+  const { data, error } = await supabase
+    .from("category_rules")
+    .select("*")
+    .order("id", { ascending: false });
+  if (error && (error.code === "42P01" || error.code === "PGRST205")) {
+    return [];
+  }
+  throwIfError(error, "Fetch category_rules");
+  return (data ?? []).map((r) => ({
+    id: r.id,
+    merchantPattern: r.merchant_pattern,
+    category: r.category,
+    createdAt: r.created_at,
+  }));
+}
+
+async function loadCategoryClassifier(
+  supabase: SupabaseClient
+): Promise<{ rules: CategoryRule[]; model: TrainedCategoryModel }> {
+  const [rules, txRes] = await Promise.all([
+    fetchCategoryRules(supabase),
+    supabase
+      .from("transactions")
+      .select("id, account_id, card_id, account_name, date, merchant, category, amount, type, notes, splits_json")
+      .eq("type", "expense")
+      .order("date", { ascending: false })
+      .limit(1500),
+  ]);
+  if (txRes.error && (txRes.error.code === "42P01" || txRes.error.code === "PGRST205")) {
+    return { rules, model: trainCategoryClassifier([], rules) };
+  }
+  throwIfError(txRes.error, "Fetch training transactions");
+  const history = (txRes.data ?? []).map(mapTransactionRow);
+  return { rules, model: trainCategoryClassifier(history, rules) };
+}
+
 export async function addTransaction(tx: Omit<Transaction, "id">): Promise<FinanceState> {
   const supabase = await ensureReady();
+  const { rules, model } = await loadCategoryClassifier(supabase);
+  const resolvedCategory =
+    tx.type === "expense"
+      ? classifyExpenseTransaction(
+          {
+            merchant: tx.merchant,
+            amount: tx.amount,
+            accountName: tx.accountName,
+            fallbackCategory: tx.category,
+          },
+          rules,
+          model
+        ).category
+      : tx.category;
   const { error } = await supabase.from("transactions").insert({
     account_id: tx.accountId,
     card_id: tx.cardId,
     account_name: tx.accountName,
     date: tx.date,
     merchant: tx.merchant,
-    category: tx.category,
+    category: resolvedCategory,
     amount: tx.amount,
     type: tx.type,
     notes: tx.notes,
@@ -856,6 +1083,7 @@ export async function importTransactionsBulk(
 ): Promise<FinanceState> {
   const supabase = await ensureReady();
   const now = new Date().toISOString();
+  const { rules, model } = await loadCategoryClassifier(supabase);
 
   if (rows.length > 0) {
     const { error } = await supabase.from("transactions").insert(
@@ -865,7 +1093,19 @@ export async function importTransactionsBulk(
         account_name: r.accountName,
         date: r.date,
         merchant: r.merchant,
-        category: r.category,
+        category:
+          r.type === "expense"
+            ? classifyExpenseTransaction(
+                {
+                  merchant: r.merchant,
+                  amount: Math.abs(r.amount),
+                  accountName: r.accountName,
+                  fallbackCategory: r.category,
+                },
+                rules,
+                model
+              ).category
+            : r.category,
         amount: Math.abs(r.amount),
         type: r.type,
         notes: "CSV Import",
@@ -902,24 +1142,32 @@ export async function upsertBudgetItem(
       .eq("id", item.id)
       .maybeSingle();
     if (existing) {
+      const payload: Record<string, unknown> = {
+        category: item.category ?? existing.category,
+        monthly_limit: item.monthlyLimit ?? existing.monthly_limit,
+        is_essential: item.isEssential !== undefined ? item.isEssential : existing.is_essential,
+        spend_category: item.spendCategory ?? existing.spend_category,
+      };
+      if (item.rollover !== undefined || "rollover" in existing) {
+        payload.rollover = item.rollover !== undefined ? item.rollover : Boolean(existing.rollover);
+      }
       const { error } = await supabase
         .from("budgets")
-        .update({
-          category: item.category ?? existing.category,
-          monthly_limit: item.monthlyLimit ?? existing.monthly_limit,
-          is_essential: item.isEssential !== undefined ? item.isEssential : existing.is_essential,
-          spend_category: item.spendCategory ?? existing.spend_category,
-        })
+        .update(payload)
         .eq("id", item.id);
       throwIfError(error, "Update budget");
     }
   } else {
-    const { error } = await supabase.from("budgets").insert({
+    const payload: Record<string, unknown> = {
       category: item.category ?? "New Category",
       monthly_limit: item.monthlyLimit ?? 100,
       is_essential: item.isEssential ?? true,
       spend_category: item.spendCategory ?? "other",
-    });
+    };
+    if (item.rollover !== undefined) {
+      payload.rollover = item.rollover;
+    }
+    const { error } = await supabase.from("budgets").insert(payload);
     throwIfError(error, "Insert budget");
   }
   return getFinanceState();
@@ -936,7 +1184,7 @@ export interface StoredConnection {
   id: number;
   provider: "simplefin" | "plaid";
   label: string;
-  credentials: Record<string, string>;
+  credentials: Record<string, unknown>;
   lastSyncedAt: string | null;
   status: string;
 }
@@ -944,7 +1192,7 @@ export interface StoredConnection {
 export async function saveConnection(
   provider: "simplefin" | "plaid",
   label: string,
-  credentials: Record<string, string>
+  credentials: Record<string, unknown>
 ): Promise<number> {
   const supabase = await ensureReady();
   const { data, error } = await supabase
@@ -974,7 +1222,7 @@ export async function getConnectionsWithSecrets(id?: number): Promise<StoredConn
     id: r.id,
     provider: r.provider,
     label: r.label,
-    credentials: JSON.parse(r.credentials_json) as Record<string, string>,
+    credentials: JSON.parse(r.credentials_json) as Record<string, unknown>,
     lastSyncedAt: r.last_synced_at,
     status: r.status,
   }));
@@ -982,7 +1230,7 @@ export async function getConnectionsWithSecrets(id?: number): Promise<StoredConn
 
 export async function updateConnectionCredentials(
   id: number,
-  credentials: Record<string, string>,
+  credentials: Record<string, unknown>,
   lastSyncedAt: string
 ): Promise<void> {
   const supabase = await ensureReady();
@@ -996,8 +1244,41 @@ export async function updateConnectionCredentials(
   throwIfError(error, "Update connection credentials");
 }
 
-export async function deleteConnection(id: number): Promise<FinanceState> {
+export async function deleteConnection(
+  id: number,
+  deleteSyncedData = false
+): Promise<FinanceState> {
   const supabase = await ensureReady();
+
+  if (deleteSyncedData) {
+    const conns = await getConnectionsWithSecrets(id);
+    const conn = conns[0];
+    if (conn) {
+      const extIds = Array.isArray(conn.credentials.accountExternalIds)
+        ? (conn.credentials.accountExternalIds as string[])
+        : [];
+      const acctNames = Array.isArray(conn.credentials.accountNames)
+        ? (conn.credentials.accountNames as string[])
+        : [];
+
+      if (extIds.length > 0) {
+        await Promise.all([
+          supabase.from("bank_accounts").delete().in("external_id", extIds),
+          supabase.from("credit_cards").delete().in("external_id", extIds),
+        ]);
+      } else {
+        await Promise.all([
+          supabase.from("bank_accounts").delete().eq("institution", conn.label),
+          supabase.from("credit_cards").delete().eq("issuer", conn.label),
+        ]);
+      }
+
+      if (acctNames.length > 0) {
+        await supabase.from("transactions").delete().in("account_name", acctNames);
+      }
+    }
+  }
+
   const { error } = await supabase.from("connections").delete().eq("id", id);
   throwIfError(error, "Delete connection");
   return getFinanceState();
@@ -1057,6 +1338,57 @@ export interface SyncedAutoLoanInput {
   currentBalance: number;
 }
 
+function inferSyncedCardRewards(name: string, issuer: string): string {
+  const key = `${name} ${issuer}`.toLowerCase();
+  const base: CardRewards = {
+    groceries: 1,
+    dining: 1,
+    gas: 1,
+    travel: 1,
+    streaming: 1,
+    online: 1,
+    other: 1,
+  };
+
+  if (key.includes("sapphire preferred")) {
+    return JSON.stringify({ ...base, dining: 3, travel: 2, streaming: 3, online: 3 });
+  }
+  if (key.includes("sapphire reserve")) {
+    return JSON.stringify({ ...base, dining: 3, travel: 3 });
+  }
+  if (key.includes("freedom unlimited")) {
+    return JSON.stringify({ ...base, dining: 3, other: 1.5, groceries: 1.5, gas: 1.5, travel: 1.5, streaming: 1.5, online: 1.5 });
+  }
+  if (key.includes("blue cash preferred")) {
+    return JSON.stringify({ ...base, groceries: 6, streaming: 6, gas: 3 });
+  }
+  if (key.includes("blue cash everyday")) {
+    return JSON.stringify({ ...base, groceries: 3, gas: 3, online: 3 });
+  }
+  if (key.includes("amex") && key.includes("gold")) {
+    return JSON.stringify({ ...base, groceries: 4, dining: 4, travel: 3 });
+  }
+  if (key.includes("savor")) {
+    return JSON.stringify({ ...base, dining: 3, groceries: 3, streaming: 3 });
+  }
+  if (key.includes("quicksilver")) {
+    return JSON.stringify({ groceries: 1.5, dining: 1.5, gas: 1.5, travel: 1.5, streaming: 1.5, online: 1.5, other: 1.5 });
+  }
+  if (key.includes("venture")) {
+    return JSON.stringify({ groceries: 2, dining: 2, gas: 2, travel: 2, streaming: 2, online: 2, other: 2 });
+  }
+  if (key.includes("double cash") || key.includes("active cash") || key.includes("fidelity")) {
+    return JSON.stringify({ groceries: 2, dining: 2, gas: 2, travel: 2, streaming: 2, online: 2, other: 2 });
+  }
+  if (key.includes("discover")) {
+    return JSON.stringify({ ...base, gas: 5, other: 1 });
+  }
+  if (key.includes("autograph")) {
+    return JSON.stringify({ ...base, dining: 3, travel: 3, gas: 3, streaming: 3 });
+  }
+  return JSON.stringify(base);
+}
+
 export async function applySyncedData(
   connectionId: number,
   banks: SyncedBankInput[],
@@ -1067,47 +1399,77 @@ export async function applySyncedData(
   const supabase = await ensureReady();
   const now = new Date().toISOString();
 
-  const defaultRewards = JSON.stringify({
-    groceries: 1,
-    dining: 1,
-    gas: 1,
-    travel: 1,
-    streaming: 1,
-    online: 1,
-    other: 1,
-  });
+  const syncedAccountNameMap = new Map<string, string>();
+  const syncedCardIdByName = new Map<string, number>();
+  const syncedBankIdByName = new Map<string, number>();
 
-  if (banks.length > 0) {
-    const { error } = await supabase.from("bank_accounts").upsert(
-      banks.map((b) => ({
-        external_id: b.externalId,
-        name: b.name,
-        institution: b.institution,
-        account_type: b.accountType,
-        last4: b.last4,
-        balance: b.balance,
-        apy: 0,
-        is_liquid: b.isLiquid,
-        connection_status: b.provider,
-        last_synced_at: now,
-      })),
-      { onConflict: "external_id" }
-    );
-    throwIfError(error, "Upsert synced bank_accounts");
+  for (const b of banks) {
+    const { data: existing } = await supabase
+      .from("bank_accounts")
+      .select("id, name")
+      .eq("external_id", b.externalId)
+      .maybeSingle();
+
+    if (existing) {
+      const persistedName =
+        existing.name && existing.name !== "Checking" && existing.name !== "Savings"
+          ? existing.name
+          : b.name;
+      syncedAccountNameMap.set(b.name, persistedName);
+      syncedBankIdByName.set(persistedName, existing.id);
+      const { error } = await supabase
+        .from("bank_accounts")
+        .update({
+          name: persistedName,
+          institution: b.institution,
+          account_type: b.accountType,
+          last4: b.last4,
+          balance: b.balance,
+          is_liquid: b.isLiquid,
+          connection_status: b.provider,
+          last_synced_at: now,
+        })
+        .eq("id", existing.id);
+      throwIfError(error, "Update synced bank_account");
+    } else {
+      const { data: inserted, error } = await supabase
+        .from("bank_accounts")
+        .insert({
+          external_id: b.externalId,
+          name: b.name,
+          institution: b.institution,
+          account_type: b.accountType,
+          last4: b.last4,
+          balance: b.balance,
+          apy: 0,
+          is_liquid: b.isLiquid,
+          connection_status: b.provider,
+          last_synced_at: now,
+        })
+        .select("id")
+        .single();
+      throwIfError(error, "Insert synced bank_account");
+      syncedAccountNameMap.set(b.name, b.name);
+      if (inserted) syncedBankIdByName.set(b.name, inserted.id);
+    }
   }
 
   for (const c of cards) {
     const { data: existing } = await supabase
       .from("credit_cards")
-      .select("id, apr, min_payment, credit_limit")
+      .select("id, name, apr, min_payment, credit_limit")
       .eq("external_id", c.externalId)
       .maybeSingle();
 
     if (existing) {
+      const persistedName =
+        existing.name && existing.name !== "Credit Card" ? existing.name : c.name;
+      syncedAccountNameMap.set(c.name, persistedName);
+      syncedCardIdByName.set(persistedName, existing.id);
       const { error } = await supabase
         .from("credit_cards")
         .update({
-          name: c.name,
+          name: persistedName,
           issuer: c.issuer,
           last4: c.last4,
           balance: c.balance,
@@ -1120,41 +1482,63 @@ export async function applySyncedData(
         .eq("id", existing.id);
       throwIfError(error, "Update synced credit_card");
     } else {
-      const { error } = await supabase.from("credit_cards").insert({
-        external_id: c.externalId,
-        name: c.name,
-        issuer: c.issuer,
-        last4: c.last4,
-        balance: c.balance,
-        credit_limit: c.creditLimit,
-        apr: c.apr ?? 21.99,
-        min_payment: c.minPayment ?? Math.max(25, Math.round(c.balance * 0.025)),
-        due_day: 15,
-        statement_day: 20,
-        rewards_json: defaultRewards,
-        color: "#0f172a",
-        connection_status: c.provider,
-        last_synced_at: now,
-        notes: "",
-      });
+      const { data: inserted, error } = await supabase
+        .from("credit_cards")
+        .insert({
+          external_id: c.externalId,
+          name: c.name,
+          issuer: c.issuer,
+          last4: c.last4,
+          balance: c.balance,
+          credit_limit: c.creditLimit,
+          apr: c.apr ?? 21.99,
+          min_payment: c.minPayment ?? Math.max(25, Math.round(c.balance * 0.025)),
+          due_day: 15,
+          statement_day: 20,
+          rewards_json: inferSyncedCardRewards(c.name, c.issuer),
+          color: "#14533c",
+          connection_status: c.provider,
+          last_synced_at: now,
+          notes: "",
+        })
+        .select("id")
+        .single();
       throwIfError(error, "Insert synced credit_card");
+      syncedAccountNameMap.set(c.name, c.name);
+      if (inserted) syncedCardIdByName.set(c.name, inserted.id);
     }
   }
 
   if (txs.length > 0) {
+    const { rules, model } = await loadCategoryClassifier(supabase);
     const { error } = await supabase.from("transactions").upsert(
-      txs.map((t) => ({
-        external_id: t.externalId,
-        account_id: null,
-        card_id: null,
-        account_name: t.accountName,
-        date: t.date,
-        merchant: t.merchant,
-        category: t.category,
-        amount: t.amount,
-        type: t.type,
-        notes: "Synced",
-      })),
+      txs.map((t) => {
+        const finalAcctName = syncedAccountNameMap.get(t.accountName) ?? t.accountName;
+        return {
+          external_id: t.externalId,
+          account_id: syncedBankIdByName.get(finalAcctName) ?? null,
+          card_id: syncedCardIdByName.get(finalAcctName) ?? null,
+          account_name: finalAcctName,
+          date: t.date,
+          merchant: t.merchant,
+          category:
+            t.type === "expense"
+              ? classifyExpenseTransaction(
+                  {
+                    merchant: t.merchant,
+                    amount: t.amount,
+                    accountName: finalAcctName,
+                    fallbackCategory: t.category,
+                  },
+                  rules,
+                  model
+                ).category
+              : t.category,
+          amount: t.amount,
+          type: t.type,
+          notes: "Synced",
+        };
+      }),
       { onConflict: "external_id", ignoreDuplicates: true }
     );
     throwIfError(error, "Upsert synced transactions");
@@ -1186,5 +1570,304 @@ export async function applySyncedData(
     .eq("id", connectionId);
   throwIfError(connErr, "Update connection synced time");
 
+  return getFinanceState();
+}
+
+export async function recategorizeTransaction(
+  transactionId: number,
+  category: string,
+  alwaysRulePattern?: string | null
+): Promise<FinanceState> {
+  const supabase = await ensureReady();
+
+  const { data: currentTx } = await supabase
+    .from("transactions")
+    .select("notes")
+    .eq("id", transactionId)
+    .maybeSingle();
+
+  const updatePayload: Record<string, unknown> = { category, splits_json: null };
+  if (currentTx && (currentTx.notes === "Synced" || currentTx.notes === "CSV Import")) {
+    updatePayload.notes = "User categorized";
+  }
+
+  const { error: txErr } = await supabase
+    .from("transactions")
+    .update(updatePayload)
+    .eq("id", transactionId);
+  throwIfError(txErr, "Recategorize transaction");
+
+  const cleanPattern = alwaysRulePattern?.trim().toLowerCase();
+  if (cleanPattern) {
+    const { error: ruleErr } = await supabase.from("category_rules").upsert(
+      {
+        merchant_pattern: cleanPattern,
+        category,
+        created_at: new Date().toISOString(),
+      },
+      { onConflict: "merchant_pattern" }
+    );
+    throwIfError(ruleErr, "Save category rule");
+
+    // Re-apply rule to existing unsplit expense transactions matching the pattern
+    const { data: allExpenses, error: listErr } = await supabase
+      .from("transactions")
+      .select("id, merchant, splits_json")
+      .eq("type", "expense");
+    throwIfError(listErr, "List expenses for rule");
+
+    const matchingIds = (allExpenses ?? [])
+      .filter((t) => {
+        if (t.splits_json) return false;
+        const m = String(t.merchant).toLowerCase();
+        const norm = normalizeMerchantKey(String(t.merchant));
+        return m.includes(cleanPattern) || norm.includes(cleanPattern);
+      })
+      .map((t) => t.id);
+
+    if (matchingIds.length > 0) {
+      const { error: bulkErr } = await supabase
+        .from("transactions")
+        .update({ category })
+        .in("id", matchingIds);
+      throwIfError(bulkErr, "Apply category rule to matching transactions");
+    }
+  }
+
+  return getFinanceState();
+}
+
+export async function splitTransaction(
+  transactionId: number,
+  splits: TransactionSplit[]
+): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const { data: tx, error: fetchErr } = await supabase
+    .from("transactions")
+    .select("id, amount")
+    .eq("id", transactionId)
+    .single();
+  throwIfError(fetchErr, "Fetch transaction to split");
+  if (!tx) {
+    throw new Error("Transaction not found.");
+  }
+
+  const validSplits = splits
+    .map((s) => ({
+      category: s.category.trim() || "Uncategorized",
+      amount: Math.round(Number(s.amount) * 100) / 100,
+    }))
+    .filter((s) => s.amount > 0);
+
+  if (validSplits.length < 2) {
+    throw new Error("A split transaction requires at least 2 positive category lines.");
+  }
+
+  const sum = validSplits.reduce((acc, s) => acc + s.amount, 0);
+  if (Math.abs(sum - Number(tx.amount)) > 0.02) {
+    throw new Error("Split amounts must sum to the transaction total.");
+  }
+
+  const sorted = [...validSplits].sort((a, b) => b.amount - a.amount);
+  const { error } = await supabase
+    .from("transactions")
+    .update({
+      category: sorted[0].category,
+      splits_json: JSON.stringify(validSplits),
+    })
+    .eq("id", transactionId);
+  throwIfError(error, "Save split transaction");
+
+  return getFinanceState();
+}
+
+export async function deleteCategoryRule(ruleId: number): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const { error } = await supabase.from("category_rules").delete().eq("id", ruleId);
+  throwIfError(error, "Delete category rule");
+  return getFinanceState();
+}
+
+export async function upsertGoal(
+  goal: Partial<SavingsGoal> & { id?: number }
+): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const now = new Date().toISOString();
+  if (goal.id) {
+    const { data: existing } = await supabase
+      .from("goals")
+      .select("*")
+      .eq("id", goal.id)
+      .maybeSingle();
+    if (existing) {
+      const { error } = await supabase
+        .from("goals")
+        .update({
+          name: goal.name ?? existing.name,
+          target_amount: goal.targetAmount ?? existing.target_amount,
+          current_amount: goal.currentAmount ?? existing.current_amount,
+          target_date: goal.targetDate !== undefined ? goal.targetDate : existing.target_date,
+          monthly_contribution: goal.monthlyContribution ?? existing.monthly_contribution,
+          notes: goal.notes ?? existing.notes,
+          updated_at: now,
+        })
+        .eq("id", goal.id);
+      throwIfError(error, "Update goal");
+    }
+  } else {
+    const { error } = await supabase.from("goals").insert({
+      name: goal.name ?? "Savings Goal",
+      target_amount: goal.targetAmount ?? 1000,
+      current_amount: goal.currentAmount ?? 0,
+      target_date: goal.targetDate ?? null,
+      monthly_contribution: goal.monthlyContribution ?? 0,
+      notes: goal.notes ?? "",
+      updated_at: now,
+    });
+    throwIfError(error, "Insert goal");
+  }
+  return getFinanceState();
+}
+
+export async function contributeToGoal(id: number, amount: number): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const { data: existing, error: fetchErr } = await supabase
+    .from("goals")
+    .select("current_amount")
+    .eq("id", id)
+    .single();
+  throwIfError(fetchErr, "Fetch goal");
+  const nextAmount = Math.max(0, Number(existing?.current_amount ?? 0) + Number(amount));
+  const { error } = await supabase
+    .from("goals")
+    .update({ current_amount: nextAmount, updated_at: new Date().toISOString() })
+    .eq("id", id);
+  throwIfError(error, "Contribute to goal");
+  return getFinanceState();
+}
+
+export async function deleteGoal(id: number): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const { error } = await supabase.from("goals").delete().eq("id", id);
+  throwIfError(error, "Delete goal");
+  return getFinanceState();
+}
+
+export interface ManualHoldingInput {
+  id?: string;
+  ticker: string;
+  name?: string;
+  accountName?: string;
+  institution?: string;
+  securityType?: SecurityType | string;
+  quantity: number;
+  price: number;
+  costBasis?: number | null;
+}
+
+export async function upsertManualHolding(input: ManualHoldingInput): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const now = new Date().toISOString();
+  const { data: existingRow, error: fetchErr } = await supabase
+    .from("connections")
+    .select("id, credentials_json")
+    .eq("provider", "manual_portfolio")
+    .maybeSingle();
+  throwIfError(fetchErr, "Fetch manual portfolio");
+
+  let creds: { investmentHoldings?: InvestmentHolding[] } = {};
+  if (existingRow?.credentials_json) {
+    try {
+      creds = JSON.parse(existingRow.credentials_json) as { investmentHoldings?: InvestmentHolding[] };
+    } catch {
+      creds = {};
+    }
+  }
+
+  const holdings: InvestmentHolding[] = Array.isArray(creds.investmentHoldings)
+    ? [...creds.investmentHoldings]
+    : [];
+
+  const ticker = String(input.ticker || "").trim().toUpperCase();
+  if (!ticker) {
+    throw new Error("Ticker symbol is required");
+  }
+  const qty = Math.max(0, Number(input.quantity || 0));
+  const price = Math.max(0, Number(input.price || 0));
+  const id = input.id?.trim() || `manual:${ticker}:${Date.now()}`;
+  const nextHolding: InvestmentHolding = {
+    id,
+    accountName: input.accountName?.trim() || "Manual Brokerage",
+    institution: input.institution?.trim() || "Manual",
+    ticker,
+    name: input.name?.trim() || ticker,
+    securityType: normalizeSecurityType(input.securityType),
+    quantity: qty,
+    price,
+    value: Math.round(qty * price * 100) / 100,
+    costBasis: input.costBasis != null && Number.isFinite(Number(input.costBasis))
+      ? Number(input.costBasis)
+      : null,
+    source: "manual",
+    updatedAt: now,
+  };
+
+  const idx = holdings.findIndex((h) => h.id === id);
+  if (idx >= 0) {
+    holdings[idx] = nextHolding;
+  } else {
+    holdings.push(nextHolding);
+  }
+
+  const payloadJson = JSON.stringify({ ...creds, investmentHoldings: holdings });
+  if (existingRow) {
+    const { error } = await supabase
+      .from("connections")
+      .update({ credentials_json: payloadJson, last_synced_at: now })
+      .eq("id", existingRow.id);
+    throwIfError(error, "Update manual portfolio");
+  } else {
+    const { error } = await supabase.from("connections").insert({
+      provider: "manual_portfolio",
+      label: "Manual Portfolio",
+      credentials_json: payloadJson,
+      last_synced_at: now,
+      status: "active",
+      created_at: now,
+    });
+    throwIfError(error, "Create manual portfolio");
+  }
+
+  return getFinanceState();
+}
+
+export async function deleteManualHolding(id: string): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const { data: existingRow, error: fetchErr } = await supabase
+    .from("connections")
+    .select("id, credentials_json")
+    .eq("provider", "manual_portfolio")
+    .maybeSingle();
+  throwIfError(fetchErr, "Fetch manual portfolio");
+  if (!existingRow) return getFinanceState();
+
+  let creds: { investmentHoldings?: InvestmentHolding[] } = {};
+  try {
+    creds = JSON.parse(existingRow.credentials_json) as { investmentHoldings?: InvestmentHolding[] };
+  } catch {
+    creds = {};
+  }
+  const holdings = (Array.isArray(creds.investmentHoldings) ? creds.investmentHoldings : []).filter(
+    (h) => h.id !== id
+  );
+
+  const { error } = await supabase
+    .from("connections")
+    .update({
+      credentials_json: JSON.stringify({ ...creds, investmentHoldings: holdings }),
+      last_synced_at: new Date().toISOString(),
+    })
+    .eq("id", existingRow.id);
+  throwIfError(error, "Delete manual holding");
   return getFinanceState();
 }

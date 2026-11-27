@@ -1,5 +1,6 @@
 import {
   applySyncedData,
+  deleteConnection,
   getConnectionsWithSecrets,
   saveConnection,
   SyncedAutoLoanInput,
@@ -8,20 +9,26 @@ import {
   SyncedTxInput,
   updateConnectionCredentials,
 } from "./db";
-import { AccountType, FinanceState } from "./types";
+import { AccountType, FinanceState, InvestmentHolding, InvestmentTransaction } from "./types";
+import { guessKeywordCategory } from "./spending-engine";
+import { normalizeSecurityType } from "./investments-engine";
 
-function guessCategory(desc: string): string {
-  const m = desc.toLowerCase();
-  if (m.includes("grocery") || m.includes("walmart") || m.includes("rouses") || m.includes("whole foods"))
-    return "Groceries & Household";
-  if (m.includes("shell") || m.includes("exxon") || m.includes("chevron") || m.includes("fuel"))
-    return "Gas & Auto Insurance";
-  if (m.includes("coffee") || m.includes("starbucks") || m.includes("restaurant") || m.includes("bistro"))
-    return "Dining & Coffee";
-  if (m.includes("entergy") || m.includes("at&t") || m.includes("netflix") || m.includes("spotify"))
-    return "Utilities, Phone & Internet";
-  if (m.includes("amazon") || m.includes("target")) return "Shopping & Personal";
-  return "Other";
+function mapPlaidCategory(primary?: string, fallbackName?: string): string {
+  if (primary) {
+    const p = primary.toUpperCase();
+    if (p.includes("FOOD_AND_DRINK")) {
+      return fallbackName?.toLowerCase().includes("grocer") ||
+        fallbackName?.toLowerCase().includes("market")
+        ? "Groceries & Household"
+        : "Dining & Coffee";
+    }
+    if (p.includes("TRANSPORTATION")) return "Gas & Auto Insurance";
+    if (p.includes("RENT_AND_UTILITIES")) return "Utilities, Phone & Internet";
+    if (p.includes("ENTERTAINMENT")) return "Streaming & Subscriptions";
+    if (p.includes("GENERAL_MERCHANDISE")) return "Shopping & Personal";
+    if (p.includes("MEDICAL")) return "Health & Gym";
+  }
+  return guessKeywordCategory(fallbackName ?? "");
 }
 
 function isCreditCardName(name: string): boolean {
@@ -71,7 +78,7 @@ export async function syncSimpleFinConnection(connectionId: number): Promise<Fin
     throw new Error("SimpleFIN connection not found.");
   }
 
-  const rawAccessUrl = conn.credentials.accessUrl;
+  const rawAccessUrl = String(conn.credentials.accessUrl ?? "");
   const parsed = new URL(rawAccessUrl);
   const authHeader =
     "Basic " + Buffer.from(`${decodeURIComponent(parsed.username)}:${decodeURIComponent(parsed.password)}`).toString("base64");
@@ -165,7 +172,7 @@ export async function syncSimpleFinConnection(connectionId: number): Promise<Fin
         accountName: acct.name,
         date: dateStr,
         merchant: t.description,
-        category: guessCategory(t.description),
+        category: guessKeywordCategory(t.description),
         amount: Math.abs(amt),
         type: amt > 0 ? "income" : "expense",
       });
@@ -191,23 +198,38 @@ function getPlaidBase(): { baseUrl: string; clientId: string; secret: string } {
   return { baseUrl, clientId, secret };
 }
 
-export async function createPlaidLinkToken(): Promise<string> {
+export async function createPlaidLinkToken(options?: {
+  accessToken?: string;
+  investmentsOnly?: boolean;
+}): Promise<string> {
   const { baseUrl, clientId, secret } = getPlaidBase();
   const redirectUri = process.env.PLAID_REDIRECT_URI?.trim();
+  const payload: Record<string, unknown> = {
+    client_id: clientId,
+    secret,
+    user: { client_user_id: "local-finance-user" },
+    client_name: "Pocket Money",
+    country_codes: ["US"],
+    language: "en",
+    ...(redirectUri ? { redirect_uri: redirectUri } : {}),
+  };
+
+  if (options?.accessToken) {
+    // Plaid Link Update Mode: omit `products` and request additional consented products
+    payload.access_token = options.accessToken;
+    payload.additional_consented_products = ["investments"];
+  } else if (options?.investmentsOnly) {
+    payload.products = ["investments"];
+    payload.optional_products = ["transactions"];
+  } else {
+    payload.products = ["transactions"];
+    payload.optional_products = ["liabilities", "investments"];
+  }
+
   const res = await fetch(`${baseUrl}/link/token/create`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      client_id: clientId,
-      secret,
-      user: { client_user_id: "local-finance-user" },
-      client_name: "FinanceManager",
-      products: ["transactions"],
-      optional_products: ["liabilities"],
-      country_codes: ["US"],
-      language: "en",
-      ...(redirectUri ? { redirect_uri: redirectUri } : {}),
-    }),
+    body: JSON.stringify(payload),
   });
   const data = (await res.json()) as { link_token?: string; error_message?: string };
   if (!res.ok || !data.link_token) {
@@ -255,7 +277,7 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
   }
 
   const { baseUrl, clientId, secret } = getPlaidBase();
-  const accessToken = conn.credentials.accessToken;
+  const accessToken = String(conn.credentials.accessToken ?? "");
 
   // 1. Accounts & balances
   const acctRes = await fetch(`${baseUrl}/accounts/balance/get`, {
@@ -312,11 +334,24 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
   }
 
   // 3. Transactions sync
-  let cursor = conn.credentials.cursor || "";
+  let cursor = String(conn.credentials.cursor ?? "");
   const txs: SyncedTxInput[] = [];
+  const resolvePlaidName = (a: { name: string; official_name?: string }) => {
+    const trimmed = a.name.trim();
+    const official = a.official_name?.trim();
+    if (
+      official &&
+      (trimmed.toLowerCase() === "credit card" ||
+        trimmed.toLowerCase() === "checking" ||
+        trimmed.toLowerCase() === "savings")
+    ) {
+      return official;
+    }
+    return trimmed;
+  };
   const accountNameById = new Map<string, string>();
   for (const a of acctJson.accounts ?? []) {
-    accountNameById.set(a.account_id, a.name);
+    accountNameById.set(a.account_id, resolvePlaidName(a));
   }
 
   let hasMore = true;
@@ -342,6 +377,7 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
         name: string;
         merchant_name?: string;
         amount: number;
+        personal_finance_category?: { primary?: string };
       }>;
       next_cursor?: string;
       has_more?: boolean;
@@ -353,7 +389,7 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
         accountName: accountNameById.get(t.account_id) || conn.label,
         date: t.date,
         merchant: desc,
-        category: guessCategory(desc),
+        category: mapPlaidCategory(t.personal_finance_category?.primary, desc),
         amount: Math.abs(t.amount),
         type: t.amount < 0 ? "income" : "expense",
       });
@@ -362,10 +398,173 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
     hasMore = Boolean(txJson.has_more);
   }
 
+  // 4. Investments holdings & trailing 90-day transactions (best-effort)
+  const nowIso = new Date().toISOString();
+  let investmentsStatus: "synced" | "consent_required" | "unsupported" | "not_checked" =
+    (conn.credentials.investmentsStatus as
+      | "synced"
+      | "consent_required"
+      | "unsupported"
+      | "not_checked"
+      | undefined) ?? "not_checked";
+  let investmentHoldings: InvestmentHolding[] = Array.isArray(conn.credentials.investmentHoldings)
+    ? (conn.credentials.investmentHoldings as InvestmentHolding[])
+    : [];
+  let investmentTransactions: InvestmentTransaction[] = Array.isArray(
+    conn.credentials.investmentTransactions
+  )
+    ? (conn.credentials.investmentTransactions as InvestmentTransaction[])
+    : [];
+
+  try {
+    const holdRes = await fetch(`${baseUrl}/investments/holdings/get`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: clientId,
+        secret,
+        access_token: accessToken,
+      }),
+    });
+    if (!holdRes.ok) {
+      const errJson = (await holdRes.json().catch(() => ({}))) as { error_code?: string };
+      const code = errJson.error_code ?? "";
+      if (code === "ADDITIONAL_CONSENT_REQUIRED") {
+        investmentsStatus = "consent_required";
+      } else if (code === "PRODUCTS_NOT_SUPPORTED" || code === "NO_INVESTMENT_ACCOUNTS") {
+        investmentsStatus = "unsupported";
+      }
+    } else {
+      const holdJson = (await holdRes.json()) as {
+        holdings?: Array<{
+          account_id: string;
+          security_id: string;
+          quantity?: number;
+          institution_price?: number;
+          institution_value?: number;
+          cost_basis?: number | null;
+        }>;
+        securities?: Array<{
+          security_id: string;
+          ticker_symbol?: string | null;
+          name?: string | null;
+          type?: string | null;
+          close_price?: number | null;
+        }>;
+      };
+      const secMap = new Map(
+        (holdJson.securities ?? []).map((s) => [s.security_id, s] as const)
+      );
+      investmentHoldings = (holdJson.holdings ?? [])
+        .filter((h) => Number(h.quantity ?? 0) !== 0 || Number(h.institution_value ?? 0) !== 0)
+        .map((h) => {
+          const sec = secMap.get(h.security_id);
+          const qty = Number(h.quantity ?? 0);
+          const price = Number(h.institution_price ?? sec?.close_price ?? 0);
+          const value = Number(h.institution_value ?? qty * price);
+          const ticker =
+            sec?.ticker_symbol?.trim() ||
+            sec?.name?.trim().slice(0, 6).toUpperCase() ||
+            "UNKNOWN";
+          return {
+            id: `plaid:${h.account_id}:${h.security_id}`,
+            accountName: accountNameById.get(h.account_id) || conn.label,
+            institution: conn.label,
+            ticker,
+            name: sec?.name?.trim() || ticker,
+            securityType: normalizeSecurityType(sec?.type),
+            quantity: qty,
+            price,
+            value,
+            costBasis: h.cost_basis != null ? Number(h.cost_basis) : null,
+            source: "plaid" as const,
+            connectionId,
+            updatedAt: nowIso,
+          };
+        });
+      investmentsStatus = "synced";
+
+      // Fetch trailing 90 days of investment transactions
+      try {
+        const endDate = nowIso.slice(0, 10);
+        const startDate = new Date(Date.now() - 90 * 86400 * 1000).toISOString().slice(0, 10);
+        const itxRes = await fetch(`${baseUrl}/investments/transactions/get`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            client_id: clientId,
+            secret,
+            access_token: accessToken,
+            start_date: startDate,
+            end_date: endDate,
+            options: { count: 100 },
+          }),
+        });
+        if (itxRes.ok) {
+          const itxJson = (await itxRes.json()) as {
+            investment_transactions?: Array<{
+              investment_transaction_id: string;
+              account_id: string;
+              security_id?: string | null;
+              date: string;
+              name?: string;
+              type?: string;
+              quantity?: number;
+              price?: number;
+              amount?: number;
+            }>;
+            securities?: Array<{
+              security_id: string;
+              ticker_symbol?: string | null;
+              name?: string | null;
+            }>;
+          };
+          const itxSecMap = new Map(
+            (itxJson.securities ?? []).map((s) => [s.security_id, s] as const)
+          );
+          investmentTransactions = (itxJson.investment_transactions ?? []).map((itx) => {
+            const sec = itx.security_id
+              ? itxSecMap.get(itx.security_id) ?? secMap.get(itx.security_id)
+              : undefined;
+            const ticker =
+              sec?.ticker_symbol?.trim() ||
+              (sec?.name ? sec.name.slice(0, 6).toUpperCase() : "CASH");
+            return {
+              id: `plaid-itx:${itx.investment_transaction_id}`,
+              accountName: accountNameById.get(itx.account_id) || conn.label,
+              date: itx.date,
+              ticker,
+              name: itx.name?.trim() || sec?.name?.trim() || ticker,
+              type: itx.type || "other",
+              quantity: Number(itx.quantity ?? 0),
+              price: Number(itx.price ?? 0),
+              amount: Number(itx.amount ?? 0),
+            };
+          });
+        }
+      } catch {
+        // Investment transactions may not be ready immediately on first link
+      }
+    }
+  } catch {
+    // Investments product is optional
+  }
+
+  const accountExternalIds = (acctJson.accounts ?? []).map((a) => `plaid:${a.account_id}`);
+  const accountNames = (acctJson.accounts ?? []).map((a) => resolvePlaidName(a));
+
   await updateConnectionCredentials(
     connectionId,
-    { ...conn.credentials, cursor },
-    new Date().toISOString()
+    {
+      ...conn.credentials,
+      cursor,
+      accountExternalIds,
+      accountNames,
+      investmentsStatus,
+      investmentHoldings,
+      investmentTransactions,
+    },
+    nowIso
   );
 
   const banks: SyncedBankInput[] = [];
@@ -377,11 +576,12 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
     const bal = a.balances.current ?? 0;
     const last4 = a.mask || "0000";
 
+    const resolvedAccountName = resolvePlaidName(a);
     if (a.type === "credit" || a.subtype === "credit card") {
       const liab = creditLiabilities.get(a.account_id);
       cards.push({
         externalId: extId,
-        name: a.name,
+        name: resolvedAccountName,
         issuer: conn.label,
         last4,
         balance: Math.abs(bal),
@@ -393,7 +593,7 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
     } else if (a.type === "loan" && (a.subtype === "auto" || a.name.toLowerCase().includes("auto"))) {
       autoLoan = {
         lender: conn.label,
-        vehicleName: a.name,
+        vehicleName: resolvedAccountName,
         currentBalance: Math.abs(bal),
       };
     } else if (a.type === "depository" || a.type === "investment") {
@@ -405,7 +605,7 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
           : "checking";
       banks.push({
         externalId: extId,
-        name: a.name,
+        name: resolvedAccountName,
         institution: conn.label,
         accountType,
         last4,
@@ -417,4 +617,29 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
   }
 
   return applySyncedData(connectionId, banks, cards, txs, autoLoan);
+}
+
+export async function disconnectAndDeleteConnection(
+  connectionId: number,
+  deleteSyncedData: boolean
+): Promise<FinanceState> {
+  const conns = await getConnectionsWithSecrets(connectionId);
+  const conn = conns[0];
+  if (conn && conn.provider === "plaid" && conn.credentials.accessToken) {
+    try {
+      const { baseUrl, clientId, secret } = getPlaidBase();
+      await fetch(`${baseUrl}/item/remove`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_id: clientId,
+          secret,
+          access_token: String(conn.credentials.accessToken),
+        }),
+      });
+    } catch {
+      // Proceed with local deletion even if remote revocation fails
+    }
+  }
+  return deleteConnection(connectionId, deleteSyncedData);
 }

@@ -1,10 +1,10 @@
 "use client";
 
-import React, { useState } from "react";
-import { Calculator, CheckCircle2 } from "lucide-react";
-import { useFinance } from "@/components/FinanceProvider";
-import { calculateLouisianaSinglePaycheck } from "@/lib/tax";
-import { fmtCurrency, fmtCurrencyExact } from "@/lib/format";
+import React, { useState } from"react";
+import { Calculator, CheckCircle2 } from"lucide-react";
+import { useFinance } from"@/components/FinanceProvider";
+import { calculateLouisianaSinglePaycheck } from"@/lib/tax";
+import { fmtCurrency, fmtCurrencyExact } from"@/lib/format";
 
 export default function IncomeTaxesPage() {
   const { state, patchFinance, saving } = useFinance();
@@ -38,49 +38,49 @@ export default function IncomeTaxesPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-900">
+        <h1 className="text-2xl font-bold tracking-tight text-[#171614]">
           Paycheck & Louisiana Tax Engine
         </h1>
-        <p className="mt-1 text-sm text-slate-500">
+        <p className="mt-1 text-sm text-[#6d6a64]">
           2026 Federal + Louisiana Single-filer tax calculation with optional pre-tax payroll deductions.
         </p>
       </div>
 
       {/* Take-Home Cadence Grid */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Annual Net Take-Home</p>
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Annual Net Take-Home</p>
           <p className="mt-1.5 text-2xl font-bold text-emerald-600 tabular-nums">
             {fmtCurrencyExact(preview.netAnnual)}
           </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
+          <p className="mt-1 text-xs text-[#8f8c85] tabular-nums">
             From {fmtCurrency(preview.grossAnnual)} gross
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Monthly Take-Home</p>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Monthly Take-Home</p>
+          <p className="mt-1.5 text-2xl font-bold text-[#171614] tabular-nums">
             {fmtCurrencyExact(preview.netMonthly)}
           </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
+          <p className="mt-1 text-xs text-[#8f8c85] tabular-nums">
             Gross {fmtCurrencyExact(preview.grossMonthly)}/mo
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Biweekly Paycheck (26/yr)</p>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Biweekly Paycheck (26/yr)</p>
+          <p className="mt-1.5 text-2xl font-bold text-[#171614] tabular-nums">
             {fmtCurrencyExact(preview.netBiweekly)}
           </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
+          <p className="mt-1 text-xs text-[#8f8c85] tabular-nums">
             Gross {fmtCurrencyExact(preview.grossBiweekly)}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-5">
-          <p className="text-xs font-medium text-slate-500">Weekly Take-Home (52/yr)</p>
-          <p className="mt-1.5 text-2xl font-bold text-slate-900 tabular-nums">
+        <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+          <p className="text-xs font-medium text-[#6d6a64]">Weekly Take-Home (52/yr)</p>
+          <p className="mt-1.5 text-2xl font-bold text-[#171614] tabular-nums">
             {fmtCurrencyExact(preview.netWeekly)}
           </p>
-          <p className="mt-1 text-xs text-slate-400 tabular-nums">
+          <p className="mt-1 text-xs text-[#8f8c85] tabular-nums">
             Effective total tax: {preview.effectiveTaxRatePct}%
           </p>
         </div>
@@ -90,30 +90,30 @@ export default function IncomeTaxesPage() {
         {/* Interactive Controls */}
         <form
           onSubmit={handleSave}
-          className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs xl:col-span-5"
+          className="space-y-4 rounded-xl border border-[#e4e1da] bg-white p-6 xl:col-span-5"
         >
           <div className="flex items-center gap-2">
-            <Calculator className="h-5 w-5 text-blue-600" />
-            <h2 className="text-base font-semibold text-slate-900">
+            <Calculator className="h-5 w-5 text-[#14533c]" />
+            <h2 className="text-base font-semibold text-[#171614]">
               Salary & Payroll Deductions
             </h2>
           </div>
 
-          <label className="block text-xs font-medium text-slate-600">
+          <label className="block text-xs font-medium text-[#5b5853]">
             Annual Gross Salary ($)
             <input
               type="number"
               step="500"
               value={draftSettings.grossAnnual}
               onChange={(e) => setGrossAnnual(Number(e.target.value))}
-              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+              className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm tabular-nums"
             />
           </label>
 
           <div>
-            <div className="flex justify-between text-xs font-medium text-slate-600">
+            <div className="flex justify-between text-xs font-medium text-[#5b5853]">
               <span>Traditional 401(k) Contribution</span>
-              <span className="font-semibold text-slate-900 tabular-nums">
+              <span className="font-semibold text-[#171614] tabular-nums">
                 {draftSettings.preTax401kPct}% ({fmtCurrency(preview.preTax401kAnnual)}/yr)
               </span>
             </div>
@@ -124,12 +124,12 @@ export default function IncomeTaxesPage() {
               step={1}
               value={draftSettings.preTax401kPct}
               onChange={(e) => setK401Pct(Number(e.target.value))}
-              className="mt-2 w-full accent-blue-600"
+              className="mt-2 w-full accent-[#14533c]"
             />
           </div>
 
           <div className="grid grid-cols-2 gap-3">
-            <label className="block text-xs font-medium text-slate-600">
+            <label className="block text-xs font-medium text-[#5b5853]">
               Annual HSA ($)
               <input
                 type="number"
@@ -138,10 +138,10 @@ export default function IncomeTaxesPage() {
                 max={4300}
                 value={draftSettings.preTaxHsaAnnual}
                 onChange={(e) => setHsaAnnual(Number(e.target.value))}
-                className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm tabular-nums"
               />
             </label>
-            <label className="block text-xs font-medium text-slate-600">
+            <label className="block text-xs font-medium text-[#5b5853]">
               Health/Dental ($/mo)
               <input
                 type="number"
@@ -149,12 +149,12 @@ export default function IncomeTaxesPage() {
                 min={0}
                 value={draftSettings.preTaxHealthMonthly}
                 onChange={(e) => setHealthMonthly(Number(e.target.value))}
-                className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+                className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm tabular-nums"
               />
             </label>
           </div>
 
-          <label className="block text-xs font-medium text-slate-600">
+          <label className="block text-xs font-medium text-[#5b5853]">
             Default Extra Monthly Debt Budget ($)
             <input
               type="number"
@@ -162,7 +162,7 @@ export default function IncomeTaxesPage() {
               min={0}
               value={draftSettings.monthlyExtraDebtBudget}
               onChange={(e) => setExtraDebtBudget(Number(e.target.value))}
-              className="mt-1 w-full rounded-xl border border-slate-200 px-3 py-2 text-sm tabular-nums"
+              className="mt-1 w-full rounded-xl border border-[#e4e1da] px-3 py-2 text-sm tabular-nums"
             />
           </label>
 
@@ -177,7 +177,7 @@ export default function IncomeTaxesPage() {
             <button
               type="submit"
               disabled={saving}
-              className="rounded-xl bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800"
+              className="rounded-xl bg-[#14533c] px-4 py-2 text-sm font-medium text-white hover:bg-[#114431]"
             >
               {saving ? "Saving..." : "Apply to App"}
             </button>
@@ -185,32 +185,32 @@ export default function IncomeTaxesPage() {
         </form>
 
         {/* Detailed Tax Breakdown */}
-        <div className="space-y-5 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs xl:col-span-7">
-          <h2 className="text-base font-semibold text-slate-900">
+        <div className="space-y-5 rounded-xl border border-[#e4e1da] bg-white p-6 xl:col-span-7">
+          <h2 className="text-base font-semibold text-[#171614]">
             Annual Tax & Deduction Waterfall
           </h2>
 
-          <div className="divide-y divide-slate-100 text-sm">
+          <div className="divide-y divide-[#eeebe4] text-sm">
             <div className="flex justify-between py-2">
-              <span className="font-medium text-slate-800">Gross Annual Salary</span>
-              <span className="font-bold text-slate-900 tabular-nums">
+              <span className="font-medium text-[#2f2d29]">Gross Annual Salary</span>
+              <span className="font-bold text-[#171614] tabular-nums">
                 {fmtCurrencyExact(preview.grossAnnual)}
               </span>
             </div>
-            <div className="flex justify-between py-2 text-slate-600">
+            <div className="flex justify-between py-2 text-[#5b5853]">
               <span>Pre-Tax Deductions (401k + HSA + Health)</span>
               <span className="tabular-nums">-{fmtCurrencyExact(preview.totalPreTaxAnnual)}</span>
             </div>
-            <div className="flex justify-between py-2 text-slate-600">
+            <div className="flex justify-between py-2 text-[#5b5853]">
               <span>
-                Federal Income Tax (Taxable: {fmtCurrency(preview.federalTaxableIncome)} after{" "}
+                Federal Income Tax (Taxable: {fmtCurrency(preview.federalTaxableIncome)} after{""}
                 {fmtCurrency(preview.federalStandardDeduction)} std. ded.)
               </span>
               <span className="font-medium text-rose-600 tabular-nums">
                 -{fmtCurrencyExact(preview.federalTaxAnnual)}
               </span>
             </div>
-            <div className="flex justify-between py-2 text-slate-600">
+            <div className="flex justify-between py-2 text-[#5b5853]">
               <span>
                 Louisiana State Tax (3.0% over {fmtCurrency(preview.laStandardDeduction)} std. ded.)
               </span>
@@ -218,13 +218,13 @@ export default function IncomeTaxesPage() {
                 -{fmtCurrencyExact(preview.laTaxAnnual)}
               </span>
             </div>
-            <div className="flex justify-between py-2 text-slate-600">
+            <div className="flex justify-between py-2 text-[#5b5853]">
               <span>Social Security (6.2%) + Medicare (1.45%)</span>
               <span className="font-medium text-rose-600 tabular-nums">
                 -{fmtCurrencyExact(preview.ficaAnnual)}
               </span>
             </div>
-            <div className="flex justify-between pt-3 text-base font-bold text-slate-900">
+            <div className="flex justify-between pt-3 text-base font-bold text-[#171614]">
               <span>Net Annual Take-Home</span>
               <span className="text-emerald-600 tabular-nums">
                 {fmtCurrencyExact(preview.netAnnual)}
@@ -232,12 +232,12 @@ export default function IncomeTaxesPage() {
             </div>
           </div>
 
-          <div className="border-t border-slate-100 pt-4">
-            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+          <div className="border-t border-[#eeebe4] pt-4">
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-[#8f8c85]">
               2026 Federal Bracket Breakdown (Single)
             </h3>
             <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 text-slate-500">
+              <thead className="border-b border-[#e4e1da] text-[#6d6a64]">
                 <tr>
                   <th className="pb-2 font-medium">Rate</th>
                   <th className="pb-2 font-medium">Taxable Bracket</th>
@@ -245,17 +245,17 @@ export default function IncomeTaxesPage() {
                   <th className="pb-2 text-right font-medium">Tax</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-[#eeebe4]">
                 {preview.federalBrackets
                   .filter((b) => b.taxableInBracket > 0 || b.rate <= 22)
                   .map((b, idx) => (
                     <tr key={idx}>
-                      <td className="py-2 font-semibold text-slate-800">{b.rate}%</td>
-                      <td className="py-2 text-slate-500">{b.rangeLabel}</td>
-                      <td className="py-2 text-right text-slate-700 tabular-nums">
+                      <td className="py-2 font-semibold text-[#2f2d29]">{b.rate}%</td>
+                      <td className="py-2 text-[#6d6a64]">{b.rangeLabel}</td>
+                      <td className="py-2 text-right text-[#4a4843] tabular-nums">
                         {fmtCurrencyExact(b.taxableInBracket)}
                       </td>
-                      <td className="py-2 text-right font-medium text-slate-900 tabular-nums">
+                      <td className="py-2 text-right font-medium text-[#171614] tabular-nums">
                         {fmtCurrencyExact(b.taxAmount)}
                       </td>
                     </tr>

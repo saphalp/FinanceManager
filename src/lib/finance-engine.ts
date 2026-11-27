@@ -1,11 +1,13 @@
-import {
+import type {
   AutoLoan,
   BudgetItem,
   CreditCard,
   FinanceState,
   PersonalDebt,
   SpendCategory,
-} from "./types";
+  Transaction,
+} from "./types.ts";
+import { getEffectiveSplits } from "./spending-engine.ts";
 
 export type DebtStrategy = "avalanche" | "snowball" | "personal_first" | "utilization";
 
@@ -82,6 +84,7 @@ export interface FinancialSummary {
   overallUtilizationPct: number;
   autoLoanDebt: number;
   personalDebtTotal: number;
+  personalReceivableTotal: number;
   totalDebt: number;
   netWorth: number;
   monthlySpendingBudget: number;
@@ -93,6 +96,8 @@ export interface FinancialSummary {
   debtToGrossIncomePct: number;
   avgCardAprPct: number;
   monthlyCardInterestEst: number;
+  monthlyAutoInterestEst: number;
+  monthlyTotalInterestEst: number;
 }
 
 const SPEND_CATEGORY_LABELS: Record<SpendCategory, string> = {
@@ -136,7 +141,14 @@ export function computeFinancialSummary(state: FinanceState): FinancialSummary {
 
   const autoLoanDebt = round2(Math.max(0, state.autoLoan.currentBalance));
   const personalDebtTotal = round2(
-    state.personalDebts.reduce((s, p) => s + Math.max(0, p.balance), 0)
+    state.personalDebts
+      .filter((p) => (p.direction ?? "owed_by_me") === "owed_by_me")
+      .reduce((s, p) => s + Math.max(0, p.balance), 0)
+  );
+  const personalReceivableTotal = round2(
+    state.personalDebts
+      .filter((p) => p.direction === "owed_to_me")
+      .reduce((s, p) => s + Math.max(0, p.balance), 0)
   );
   const totalDebt = round2(totalCardsDebt + autoLoanDebt + personalDebtTotal);
   const netWorth = round2(totalAssets - totalDebt);
@@ -180,6 +192,10 @@ export function computeFinancialSummary(state: FinanceState): FinancialSummary {
   const monthlyCardInterestEst = round2(
     state.creditCards.reduce((s, c) => s + (c.balance * (c.apr / 100)) / 12, 0)
   );
+  const monthlyAutoInterestEst = round2(
+    (autoLoanDebt * (state.autoLoan.apr / 100)) / 12
+  );
+  const monthlyTotalInterestEst = round2(monthlyCardInterestEst + monthlyAutoInterestEst);
 
   return {
     totalAssets,
@@ -191,6 +207,7 @@ export function computeFinancialSummary(state: FinanceState): FinancialSummary {
     overallUtilizationPct,
     autoLoanDebt,
     personalDebtTotal,
+    personalReceivableTotal,
     totalDebt,
     netWorth,
     monthlySpendingBudget,
@@ -202,6 +219,8 @@ export function computeFinancialSummary(state: FinanceState): FinancialSummary {
     debtToGrossIncomePct,
     avgCardAprPct,
     monthlyCardInterestEst,
+    monthlyAutoInterestEst,
+    monthlyTotalInterestEst,
   };
 }
 
@@ -237,7 +256,7 @@ function buildDebtItems(
       });
     }
     for (const p of personalDebts) {
-      if (p.balance > 0.01) {
+      if (p.balance > 0.01 && (p.direction ?? "owed_by_me") === "owed_by_me") {
         items.push({
           key: `personal-${p.id}`,
           id: p.id,
@@ -521,34 +540,42 @@ export function simulateDebtPayoff(
   };
 }
 
+function mapCategoryToSpendCategory(category: string): SpendCategory | null {
+  const c = category.toLowerCase();
+  if (
+    c.includes("rent") ||
+    c.includes("housing") ||
+    c.includes("mortgage") ||
+    c.includes("debt payment") ||
+    c.includes("credit card payment") ||
+    c.includes("auto loan") ||
+    c.includes("income") ||
+    c.includes("transfer")
+  ) {
+    return null;
+  }
+  if (c.includes("grocer") || c.includes("supermarket")) return "groceries";
+  if (c.includes("dining") || c.includes("coffee") || c.includes("restaurant")) return "dining";
+  if (c.includes("gas") || c.includes("fuel") || c.includes("transit") || c.includes("uber")) return "gas";
+  if (c.includes("travel") || c.includes("flight") || c.includes("hotel") || c.includes("airline")) return "travel";
+  if (c.includes("streaming") || c.includes("entertainment") || c.includes("music")) return "streaming";
+  if (c.includes("shopping") || c.includes("online") || c.includes("personal") || c.includes("amazon")) return "online";
+  return "other";
+}
+
 export function computeCardOptimizer(
   cards: CreditCard[],
-  budgets: BudgetItem[]
+  budgets: BudgetItem[],
+  transactions: Transaction[] = []
 ): {
   recommendations: CardRecommendation[];
   estimatedMonthlyCashback: number;
   estimatedAnnualCashback: number;
   baselineAnnualCashback: number;
   extraRewardsVsFlat: number;
+  spendSourceUsed: "actual" | "mixed" | "budget";
+  allCardsFlatRewards: boolean;
 } {
-  const spendByCategory: Record<SpendCategory, number> = {
-    groceries: 0,
-    dining: 0,
-    gas: 0,
-    travel: 0,
-    streaming: 0,
-    online: 0,
-    other: 0,
-  };
-
-  for (const b of budgets) {
-    // Rent & Utilities typically can't earn card rewards without fees unless specified; exclude housing rent from card spend
-    if (b.category.toLowerCase().includes("rent") || b.category.toLowerCase().includes("housing")) {
-      continue;
-    }
-    spendByCategory[b.spendCategory] += b.monthlyLimit;
-  }
-
   const categories: SpendCategory[] = [
     "groceries",
     "dining",
@@ -559,14 +586,122 @@ export function computeCardOptimizer(
     "other",
   ];
 
-  const recommendations: CardRecommendation[] = categories.map((category) => {
-    const sorted = [...cards].sort(
-      (a, b) => (b.rewards[category] ?? 1) - (a.rewards[category] ?? 1)
+  const budgetSpendByCategory: Record<SpendCategory, number> = {
+    groceries: 0,
+    dining: 0,
+    gas: 0,
+    travel: 0,
+    streaming: 0,
+    online: 0,
+    other: 0,
+  };
+
+  for (const b of budgets) {
+    if (
+      b.category.toLowerCase().includes("rent") ||
+      b.category.toLowerCase().includes("housing")
+    ) {
+      continue;
+    }
+    budgetSpendByCategory[b.spendCategory] += b.monthlyLimit;
+  }
+
+  // Compute monthly actual spend per SpendCategory across up to last 3 months of expenses
+  const actualSpendByCategory: Record<SpendCategory, number> = {
+    groceries: 0,
+    dining: 0,
+    gas: 0,
+    travel: 0,
+    streaming: 0,
+    online: 0,
+    other: 0,
+  };
+  const expenseTxs = transactions.filter((t) => t.type === "expense");
+  let hasActualSpend = false;
+  if (expenseTxs.length > 0) {
+    const sortedDates = expenseTxs.map((t) => t.date).sort();
+    const latestIso = sortedDates[sortedDates.length - 1];
+    const cutoff = new Date(`${latestIso}T00:00:00`);
+    cutoff.setDate(cutoff.getDate() - 89);
+    const cutoffIso = cutoff.toISOString().slice(0, 10);
+
+    const activeMonths = new Set<string>();
+    const rawTotals: Record<SpendCategory, number> = {
+      groceries: 0,
+      dining: 0,
+      gas: 0,
+      travel: 0,
+      streaming: 0,
+      online: 0,
+      other: 0,
+    };
+
+    for (const tx of expenseTxs) {
+      if (tx.date < cutoffIso) continue;
+      activeMonths.add(tx.date.slice(0, 7));
+      for (const s of getEffectiveSplits(tx)) {
+        const mapped = mapCategoryToSpendCategory(s.category);
+        if (!mapped) continue;
+        rawTotals[mapped] += s.amount;
+        hasActualSpend = true;
+      }
+    }
+
+    const monthCount = Math.max(1, activeMonths.size);
+    for (const cat of categories) {
+      actualSpendByCategory[cat] = round2(rawTotals[cat] / monthCount);
+    }
+  }
+
+  let usedActualCats = 0;
+  let usedBudgetCats = 0;
+  const spendByCategory: Record<SpendCategory, number> = {
+    groceries: 0,
+    dining: 0,
+    gas: 0,
+    travel: 0,
+    streaming: 0,
+    online: 0,
+    other: 0,
+  };
+
+  for (const cat of categories) {
+    if (actualSpendByCategory[cat] > 0) {
+      spendByCategory[cat] = actualSpendByCategory[cat];
+      usedActualCats++;
+    } else {
+      spendByCategory[cat] = budgetSpendByCategory[cat];
+      if (budgetSpendByCategory[cat] > 0) usedBudgetCats++;
+    }
+  }
+
+  const spendSourceUsed: "actual" | "mixed" | "budget" =
+    hasActualSpend && usedActualCats > 0
+      ? usedBudgetCats > 0
+        ? "mixed"
+        : "actual"
+      : "budget";
+
+  const allCardsFlatRewards =
+    cards.length > 0 &&
+    cards.every((c) =>
+      categories.every((cat) => (c.rewards?.[cat] ?? 1) === (c.rewards?.other ?? 1))
     );
+
+  const recommendations: CardRecommendation[] = categories.map((category) => {
+    const sorted = [...cards].sort((a, b) => {
+      const rateDiff = (b.rewards?.[category] ?? 1) - (a.rewards?.[category] ?? 1);
+      if (rateDiff !== 0) return rateDiff;
+      const baseDiff = (b.rewards?.other ?? 1) - (a.rewards?.other ?? 1);
+      if (baseDiff !== 0) return baseDiff;
+      const aprDiff = a.apr - b.apr;
+      if (aprDiff !== 0) return aprDiff;
+      return b.creditLimit - b.balance - (a.creditLimit - a.balance);
+    });
     const bestCard = sorted[0] ?? null;
     const runnerUpCard = sorted[1] ?? null;
-    const rewardRatePct = bestCard ? bestCard.rewards[category] ?? 1 : 0;
-    const runnerUpRatePct = runnerUpCard ? runnerUpCard.rewards[category] ?? 1 : 0;
+    const rewardRatePct = bestCard ? bestCard.rewards?.[category] ?? 1 : 0;
+    const runnerUpRatePct = runnerUpCard ? runnerUpCard.rewards?.[category] ?? 1 : 0;
     const monthlySpend = round2(spendByCategory[category]);
     const monthlyCashback = round2(monthlySpend * (rewardRatePct / 100));
     const annualCashback = round2(monthlyCashback * 12);
@@ -597,6 +732,8 @@ export function computeCardOptimizer(
     estimatedAnnualCashback,
     baselineAnnualCashback,
     extraRewardsVsFlat: round2(estimatedAnnualCashback - baselineAnnualCashback),
+    spendSourceUsed,
+    allCardsFlatRewards,
   };
 }
 
@@ -624,7 +761,7 @@ export function generateFreeLocalInsights(state: FinanceState): LocalInsight[] {
         severity: "high",
         title: `Credit card interest is costing ~\$${summary.monthlyCardInterestEst.toFixed(0)}/mo`,
         detail: `${highestCard.name} (${highestCard.apr.toFixed(2)}% APR, \$${highestCard.balance.toLocaleString()} balance) is your most expensive debt. Directing extra cash flow here first saves guaranteed ${highestCard.apr.toFixed(1)}% return.`,
-        actionPage: "/cards",
+        actionPage: "/debts",
         actionLabel: "View Card Payoff Plan",
       });
     }
@@ -640,7 +777,7 @@ export function generateFreeLocalInsights(state: FinanceState): LocalInsight[] {
       severity: "medium",
       title: `${highUtilCards.length} card${highUtilCards.length > 1 ? "s" : ""} above 30% credit utilization`,
       detail: `Overall card utilization is ${summary.overallUtilizationPct}%. Dropping high-utilization cards (${highUtilCards.map((c) => c.name).join(", ")}) under 30% will significantly boost your credit score.`,
-      actionPage: "/cards",
+      actionPage: "/debts",
       actionLabel: "Check Utilization",
     });
   }
@@ -684,15 +821,15 @@ export function generateFreeLocalInsights(state: FinanceState): LocalInsight[] {
   }
 
   // 5. Cashback optimization note
-  const optimizer = computeCardOptimizer(state.creditCards, state.budgets);
+  const optimizer = computeCardOptimizer(state.creditCards, state.budgets, state.transactions);
   if (optimizer.extraRewardsVsFlat > 50) {
     insights.push({
       id: "cashback-opt",
       severity: "positive",
       title: `Earn ~\$${optimizer.estimatedAnnualCashback.toLocaleString()}/yr in cashback`,
       detail: `Routing groceries, dining, and gas to your highest-multiplier cards earns ~\$${optimizer.extraRewardsVsFlat.toFixed(0)}/yr more than a flat 1.5% card—just make sure to pay new charges off in full if avoiding interest.`,
-      actionPage: "/cards",
-      actionLabel: "Open Card Cheat Sheet",
+      actionPage: "/debts?view=optimizer",
+      actionLabel: "Open Cashback Optimizer",
     });
   }
 
