@@ -14,7 +14,7 @@
 
 # Environment files
 .env*
-!.env.example
+
 
 # Misc
 .DS_Store

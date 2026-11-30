@@ -1,6 +1,3 @@
--- FinanceManager Postgres Schema (Supabase)
--- Note: The app also runs these CREATE TABLE IF NOT EXISTS statements automatically on first boot.
-
 CREATE TABLE IF NOT EXISTS tax_settings (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   gross_annual DOUBLE PRECISION NOT NULL,
