@@ -47,4 +47,12 @@ jobs:
       - name: Health check
         run: |
           for i in {1..15}; do
-            if curl -fs
+            if curl -fs http://localhost:${{ env.PORT }}/ > /dev/null; then
+              echo "App is up"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Health check failed"
+          sudo journalctl -u ${{ env.SERVICE }} -n 50 --no-pager || true
+          exit 1
