@@ -1,4 +1,5 @@
 import type { Transaction } from "./types.ts";
+import { isPaymentCategory } from "./categories.ts";
 import {
   computeCategoryComparisons,
   computeSpendingBreakdown,
@@ -59,6 +60,7 @@ export function detectFeeCharges(
 
   for (const tx of transactions) {
     if (tx.type !== "expense") continue;
+    if (isPaymentCategory(tx.category)) continue;
     if (bounds && (tx.date < bounds.startDate || tx.date > bounds.endDate)) continue;
 
     const text = `${tx.merchant} ${tx.notes} ${tx.category}`.toLowerCase();

@@ -7,6 +7,12 @@ import type {
   SpendCategory,
   Transaction,
 } from "./types.ts";
+import {
+  SPEND_CATEGORY_LABELS,
+  categoryToRewardBucket,
+  isBankCreditCardPaymentSignal,
+  isPaymentCategory,
+} from "./categories.ts";
 import { getEffectiveSplits } from "./spending-engine.ts";
 
 export type DebtStrategy = "avalanche" | "snowball" | "personal_first" | "utilization";
@@ -99,16 +105,6 @@ export interface FinancialSummary {
   monthlyAutoInterestEst: number;
   monthlyTotalInterestEst: number;
 }
-
-const SPEND_CATEGORY_LABELS: Record<SpendCategory, string> = {
-  groceries: "Groceries & Supermarkets",
-  dining: "Dining & Coffee",
-  gas: "Gas & Transit",
-  travel: "Travel & Hotels",
-  streaming: "Streaming & Utilities",
-  online: "Online Shopping",
-  other: "Everything Else",
-};
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
@@ -540,29 +536,6 @@ export function simulateDebtPayoff(
   };
 }
 
-function mapCategoryToSpendCategory(category: string): SpendCategory | null {
-  const c = category.toLowerCase();
-  if (
-    c.includes("rent") ||
-    c.includes("housing") ||
-    c.includes("mortgage") ||
-    c.includes("debt payment") ||
-    c.includes("credit card payment") ||
-    c.includes("auto loan") ||
-    c.includes("income") ||
-    c.includes("transfer")
-  ) {
-    return null;
-  }
-  if (c.includes("grocer") || c.includes("supermarket")) return "groceries";
-  if (c.includes("dining") || c.includes("coffee") || c.includes("restaurant")) return "dining";
-  if (c.includes("gas") || c.includes("fuel") || c.includes("transit") || c.includes("uber")) return "gas";
-  if (c.includes("travel") || c.includes("flight") || c.includes("hotel") || c.includes("airline")) return "travel";
-  if (c.includes("streaming") || c.includes("entertainment") || c.includes("music")) return "streaming";
-  if (c.includes("shopping") || c.includes("online") || c.includes("personal") || c.includes("amazon")) return "online";
-  return "other";
-}
-
 export function computeCardOptimizer(
   cards: CreditCard[],
   budgets: BudgetItem[],
@@ -597,13 +570,12 @@ export function computeCardOptimizer(
   };
 
   for (const b of budgets) {
-    if (
-      b.category.toLowerCase().includes("rent") ||
-      b.category.toLowerCase().includes("housing")
-    ) {
+    const derivedBucket = categoryToRewardBucket(b.category);
+    if (derivedBucket === null) {
       continue;
     }
-    budgetSpendByCategory[b.spendCategory] += b.monthlyLimit;
+    const bucket = b.spendCategory || derivedBucket;
+    budgetSpendByCategory[bucket] += b.monthlyLimit;
   }
 
   // Compute monthly actual spend per SpendCategory across up to last 3 months of expenses
@@ -640,7 +612,7 @@ export function computeCardOptimizer(
       if (tx.date < cutoffIso) continue;
       activeMonths.add(tx.date.slice(0, 7));
       for (const s of getEffectiveSplits(tx)) {
-        const mapped = mapCategoryToSpendCategory(s.category);
+        const mapped = categoryToRewardBucket(s.category);
         if (!mapped) continue;
         rawTotals[mapped] += s.amount;
         hasActualSpend = true;
@@ -735,6 +707,247 @@ export function computeCardOptimizer(
     spendSourceUsed,
     allCardsFlatRewards,
   };
+}
+
+export interface BudgetCardRecommendation {
+  budgetCategory: string;
+  rewardBucket: SpendCategory | null;
+  isRewardable: boolean;
+  monthlySpend: number;
+  spendSource: "actual" | "budget";
+  bestCard: CreditCard | null;
+  rewardRatePct: number;
+  monthlyCashback: number;
+  annualCashback: number;
+  runnerUpCard: CreditCard | null;
+  runnerUpRatePct: number;
+}
+
+/**
+ * Computes best-card vs runner-up recommendations strictly across the user's
+ * defined budget categories on the Budgets page (no extra categories).
+ */
+export function computeBudgetCategoryCardOptimizer(
+  cards: CreditCard[],
+  budgets: BudgetItem[],
+  transactions: Transaction[] = []
+): {
+  items: BudgetCardRecommendation[];
+  estimatedMonthlyCashback: number;
+  estimatedAnnualCashback: number;
+  baselineAnnualCashback: number;
+  extraRewardsVsFlat: number;
+  allCardsFlatRewards: boolean;
+} {
+  const actualByBudgetCat = new Map<string, number>();
+  const activeMonths = new Set<string>();
+  const relevantTxs = transactions.filter((t) => t.type === "expense" || t.type === "payment");
+  if (relevantTxs.length > 0) {
+    const sortedDates = relevantTxs.map((t) => t.date).sort();
+    const latestIso = sortedDates[sortedDates.length - 1];
+    const cutoff = new Date(`${latestIso}T00:00:00`);
+    cutoff.setDate(cutoff.getDate() - 89);
+    const cutoffIso = cutoff.toISOString().slice(0, 10);
+
+    const budgetByLower = new Map(budgets.map((b) => [b.category.trim().toLowerCase(), b.category]));
+    for (const tx of relevantTxs) {
+      if (tx.date < cutoffIso) continue;
+      activeMonths.add(tx.date.slice(0, 7));
+      if (tx.type === "expense") {
+        for (const s of getEffectiveSplits(tx)) {
+          const matched = budgetByLower.get(s.category.trim().toLowerCase());
+          if (!matched) continue;
+          actualByBudgetCat.set(matched, (actualByBudgetCat.get(matched) ?? 0) + s.amount);
+        }
+      } else {
+        const matched = budgetByLower.get(tx.category.trim().toLowerCase());
+        if (matched) {
+          actualByBudgetCat.set(matched, (actualByBudgetCat.get(matched) ?? 0) + tx.amount);
+        }
+      }
+    }
+  }
+  const monthCount = Math.max(1, activeMonths.size);
+
+  const rewardBuckets: SpendCategory[] = [
+    "groceries",
+    "dining",
+    "gas",
+    "travel",
+    "streaming",
+    "online",
+    "other",
+  ];
+  const allCardsFlatRewards =
+    cards.length > 0 &&
+    cards.every((c) =>
+      rewardBuckets.every((cat) => (c.rewards?.[cat] ?? 1) === (c.rewards?.other ?? 1))
+    );
+
+  const items: BudgetCardRecommendation[] = budgets.map((b) => {
+    const derivedBucket = categoryToRewardBucket(b.category);
+    const rewardBucket =
+      derivedBucket === null
+        ? null
+        : isPaymentCategory(b.category)
+        ? null
+        : b.spendCategory || derivedBucket;
+    const rawActual = actualByBudgetCat.get(b.category) ?? 0;
+    const actualMonthly = rawActual > 0 ? round2(rawActual / monthCount) : 0;
+    const spendSource: "actual" | "budget" = actualMonthly > 0 ? "actual" : "budget";
+    const monthlySpend = actualMonthly > 0 ? actualMonthly : round2(b.monthlyLimit);
+
+    if (!rewardBucket) {
+      return {
+        budgetCategory: b.category,
+        rewardBucket: null,
+        isRewardable: false,
+        monthlySpend,
+        spendSource,
+        bestCard: null,
+        rewardRatePct: 0,
+        monthlyCashback: 0,
+        annualCashback: 0,
+        runnerUpCard: null,
+        runnerUpRatePct: 0,
+      };
+    }
+
+    const sorted = [...cards].sort((a, bCard) => {
+      const rateDiff =
+        (bCard.rewards?.[rewardBucket] ?? 1) - (a.rewards?.[rewardBucket] ?? 1);
+      if (rateDiff !== 0) return rateDiff;
+      const baseDiff = (bCard.rewards?.other ?? 1) - (a.rewards?.other ?? 1);
+      if (baseDiff !== 0) return baseDiff;
+      const aprDiff = a.apr - bCard.apr;
+      if (aprDiff !== 0) return aprDiff;
+      return bCard.creditLimit - bCard.balance - (a.creditLimit - a.balance);
+    });
+    const bestCard = sorted[0] ?? null;
+    const runnerUpCard = sorted[1] ?? null;
+    const rewardRatePct = bestCard ? bestCard.rewards?.[rewardBucket] ?? 1 : 0;
+    const runnerUpRatePct = runnerUpCard ? runnerUpCard.rewards?.[rewardBucket] ?? 1 : 0;
+    const monthlyCashback = round2(monthlySpend * (rewardRatePct / 100));
+    const annualCashback = round2(monthlyCashback * 12);
+
+    return {
+      budgetCategory: b.category,
+      rewardBucket,
+      isRewardable: true,
+      monthlySpend,
+      spendSource,
+      bestCard,
+      rewardRatePct,
+      monthlyCashback,
+      annualCashback,
+      runnerUpCard,
+      runnerUpRatePct,
+    };
+  });
+
+  const totalRewardableMonthlySpend = items
+    .filter((i) => i.isRewardable)
+    .reduce((s, i) => s + i.monthlySpend, 0);
+  const estimatedMonthlyCashback = round2(
+    items.reduce((s, i) => s + i.monthlyCashback, 0)
+  );
+  const estimatedAnnualCashback = round2(estimatedMonthlyCashback * 12);
+  const baselineAnnualCashback = round2(totalRewardableMonthlySpend * 0.015 * 12);
+
+  return {
+    items,
+    estimatedMonthlyCashback,
+    estimatedAnnualCashback,
+    baselineAnnualCashback,
+    extraRewardsVsFlat: round2(estimatedAnnualCashback - baselineAnnualCashback),
+    allCardsFlatRewards,
+  };
+}
+
+export interface RecordedDebtPaymentItem {
+  id: string;
+  title: string;
+  categoryLabel: string;
+  date: string;
+  amount: number;
+  subtitle: string;
+  source: "manual" | "synced" | "ledger";
+}
+
+/**
+ * Combines manual Debt Payment logs with bank-side payment transactions
+ * (credit card autopays, IOU repayments, auto loan payments) while avoiding
+ * duplicates with paired card transactions or already-logged debt payments.
+ */
+export function computeRecordedDebtPayments(
+  state: FinanceState,
+  limit = 40
+): RecordedDebtPaymentItem[] {
+  const cardIdSet = new Set(state.creditCards.map((c) => c.id));
+  const cardNameSet = new Set(state.creditCards.map((c) => c.name.trim().toLowerCase()));
+
+  const items: RecordedDebtPaymentItem[] = state.debtPaymentLogs.map((log) => ({
+    id: `log-${log.id}`,
+    title: log.targetName,
+    categoryLabel:
+      log.targetType === "personal"
+        ? "IOU Payment"
+        : log.targetType === "auto"
+        ? "Auto Loan"
+        : "Credit Card Payment",
+    date: log.paidAt.slice(0, 10),
+    amount: round2(log.amount),
+    subtitle: log.note || "Recorded debt payment",
+    source: "manual",
+  }));
+
+  for (const tx of state.transactions) {
+    const belongsToCard =
+      (tx.cardId != null && cardIdSet.has(tx.cardId)) ||
+      cardNameSet.has(tx.accountName.trim().toLowerCase());
+    if (belongsToCard) continue;
+
+    const isPayment =
+      tx.type === "payment" ||
+      isPaymentCategory(tx.category) ||
+      isBankCreditCardPaymentSignal(tx.merchant, tx.category);
+    if (!isPayment) continue;
+
+    // Avoid duplicating a manual debt_payment_log + its companion transaction
+    const txMs = new Date(`${tx.date}T12:00:00`).getTime();
+    const matchesManualLog = state.debtPaymentLogs.some((log) => {
+      if (Math.abs(log.amount - tx.amount) > 0.02) return false;
+      const logMs = new Date(`${log.paidAt.slice(0, 10)}T12:00:00`).getTime();
+      if (Math.abs(logMs - txMs) > 2 * 24 * 3600 * 1000) return false;
+      const merch = tx.merchant.toLowerCase();
+      return (
+        merch.includes(log.targetName.toLowerCase()) ||
+        merch.startsWith("payment to ")
+      );
+    });
+    if (matchesManualLog) continue;
+
+    const categoryLabel =
+      tx.category && tx.category !== "Uncategorized" && tx.category !== "Other"
+        ? tx.category
+        : isBankCreditCardPaymentSignal(tx.merchant, tx.category)
+        ? "Credit Card Payment"
+        : "Debt Payment";
+
+    items.push({
+      id: `tx-${tx.id}`,
+      title: tx.merchant,
+      categoryLabel,
+      date: tx.date,
+      amount: round2(tx.amount),
+      subtitle: tx.notes ? `${tx.accountName} • ${tx.notes}` : tx.accountName,
+      source: tx.notes === "Synced" ? "synced" : "ledger",
+    });
+  }
+
+  return items
+    .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id))
+    .slice(0, limit);
 }
 
 export interface LocalInsight {

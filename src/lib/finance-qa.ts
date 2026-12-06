@@ -101,7 +101,8 @@ const CATEGORY_ALIASES: Array<{ keywords: string[]; category: string; spendCat?:
   { keywords: ["shopping", "amazon", "personal", "clothes", "online"], category: "Shopping & Personal", spendCat: "online" },
   { keywords: ["health", "gym", "medical", "doctor", "pharmacy"], category: "Health & Gym" },
   { keywords: ["travel", "flight", "hotel", "airline"], category: "Travel", spendCat: "travel" },
-  { keywords: ["fee", "late fee", "overdraft", "interest"], category: "Fees & Interest" },
+  { keywords: ["credit card payment", "card payment", "cc payment"], category: "Credit Card Payment" },
+  { keywords: ["iou payment", "paid back"], category: "IOU Payment" },
   { keywords: ["uncategorized"], category: "Uncategorized" },
 ];
 
@@ -226,7 +227,31 @@ export function answerFinanceQuestion(
     };
   }
 
-  // 3. Specific category lookup
+  // 3. Credit Card Payments & IOU Payments in period
+  if (
+    q.includes("credit card payment") ||
+    q.includes("card payment") ||
+    q.includes("iou payment")
+  ) {
+    const isIouQuery = q.includes("iou");
+    const catName = isIouQuery ? "IOU Payment" : "Credit Card Payment";
+    const paid = isIouQuery ? monthSummary.iouPaymentsPaid : monthSummary.cardPaymentsPaid;
+    return {
+      answer: isIouQuery
+        ? `In ${bounds.label}, you recorded ${money(paid)} in IOU Payments (counted in Money Out and applied to personal balances). Total Credit Card Payments in the same period: ${money(monthSummary.cardPaymentsPaid)}.`
+        : `In ${bounds.label}, you recorded ${money(paid)} in Credit Card Payments (excluded from Money Out to avoid double-counting your card purchases, and credited toward your ${money(monthSummary.totalMinimumDebtPayments)} minimum debt obligations). IOU Payments in period: ${money(monthSummary.iouPaymentsPaid)}.`,
+      highlights: [
+        { label: catName, value: money(paid) },
+        { label: "Card Payments", value: money(monthSummary.cardPaymentsPaid) },
+        { label: "IOU Payments", value: money(monthSummary.iouPaymentsPaid) },
+      ],
+      links: [
+        { label: `View ${catName}s`, href: `/transactions?category=${encodeURIComponent(catName)}` },
+      ],
+    };
+  }
+
+  // 3b. Specific category lookup
   const matchedAlias = CATEGORY_ALIASES.find((a) =>
     a.keywords.some((kw) => q.includes(kw))
   );

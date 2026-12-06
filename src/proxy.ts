@@ -6,9 +6,17 @@ export async function proxy(req: NextRequest) {
   if (!passcode) return NextResponse.next();
 
   const { pathname } = req.nextUrl;
+  const cronSecret = process.env.CRON_SECRET?.trim();
+  const isAuthorizedCron =
+    pathname === "/api/connections/sync" &&
+    Boolean(cronSecret) &&
+    req.headers.get("authorization")?.trim() === `Bearer ${cronSecret}`;
+
   if (
     pathname === "/login" ||
     pathname.startsWith("/api/auth") ||
+    pathname === "/api/connections/plaid/webhook" ||
+    isAuthorizedCron ||
     pathname.startsWith("/_next") ||
     pathname === "/favicon.ico"
   ) {

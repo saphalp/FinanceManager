@@ -2,6 +2,15 @@ import { createClient, SupabaseClient } from "@supabase/supabase-js";
 import { calculateLouisianaSinglePaycheck } from "./tax";
 import { normalizeMerchantKey } from "./spending-engine";
 import {
+  categoryToRewardBucket,
+  inferCategoryFromMerchant,
+  isBankCreditCardPaymentSignal,
+  isCreditCardPaymentSignal,
+  isPaymentCategory,
+  matchToUserBudgetCategory,
+  normalizeLegacyCategory,
+} from "./categories";
+import {
   classifyExpenseTransaction,
   trainCategoryClassifier,
   type TrainedCategoryModel,
@@ -19,6 +28,7 @@ import {
   FinanceState,
   InvestmentHolding,
   InvestmentTransaction,
+  ManualSubscription,
   MonthlySnapshot,
   PayFrequency,
   PersonalDebt,
@@ -568,38 +578,128 @@ export async function getFinanceState(): Promise<FinanceState> {
     }
   }
 
-  const budgets: BudgetItem[] = (budgetsRes.data ?? []).map((b) => ({
-    id: b.id,
-    category: b.category,
-    monthlyLimit: Number(b.monthly_limit),
-    isEssential: Boolean(b.is_essential),
-    spendCategory: b.spend_category as SpendCategory,
-    rollover: Boolean(b.rollover ?? false),
-  }));
-
-  const goals: SavingsGoal[] = (goalsRes.data ?? []).map((g) => ({
-    id: g.id,
-    name: g.name,
-    targetAmount: Number(g.target_amount),
-    currentAmount: Number(g.current_amount),
-    targetDate: g.target_date ?? null,
-    monthlyContribution: Number(g.monthly_contribution ?? 0),
-    notes: g.notes ?? "",
-    updatedAt: g.updated_at,
-  }));
-
-  const snapshots: MonthlySnapshot[] = (snapsRes.data ?? []).map((s) => ({
-    id: s.id,
-    month: s.month,
-    totalAssets: Number(s.total_assets),
-    liquidCash: Number(s.liquid_cash),
-    totalDebt: Number(s.total_debt),
-    netWorth: Number(s.net_worth),
-  }));
+  // Normalize any credit card inflows previously stored as "income" into "payment"
+  const creditCardIdSet = new Set(creditCards.map((c) => c.id));
+  const creditCardNameSet = new Set(
+    creditCards.map((c) => c.name.trim().toLowerCase())
+  );
+  const duplicateCardPaymentIds: number[] = [];
+  const badCardTypeOnlyIds: number[] = [];
+  const legacyDebtCatIds = new Map<string, number[]>();
+  const paymentTypeSyncIds: number[] = [];
+  const healedSyncedMistaggedRows: Array<{ id: number; category: string; type: "expense" | "payment" }> = [];
+  const rawBudgetCats = (budgetsRes.data ?? [])
+    .map((b) => String(b.category ?? "").trim())
+    .filter(Boolean);
+  transactions = transactions
+    .filter((t) => {
+      const belongsToCard =
+        (t.cardId != null && creditCardIdSet.has(t.cardId)) ||
+        creditCardNameSet.has(t.accountName.trim().toLowerCase());
+      if (
+        belongsToCard &&
+        (t.type === "payment" || t.type === "income") &&
+        (isCreditCardPaymentSignal(t.merchant, t.category) ||
+          t.category === "Income" ||
+          t.category === "Other" ||
+          t.category === "Uncategorized")
+      ) {
+        duplicateCardPaymentIds.push(t.id);
+        return false;
+      }
+      return true;
+    })
+    .map((t) => {
+      const belongsToCard =
+        (t.cardId != null && creditCardIdSet.has(t.cardId)) ||
+        creditCardNameSet.has(t.accountName.trim().toLowerCase());
+      if (belongsToCard && t.type === "income") {
+        badCardTypeOnlyIds.push(t.id);
+        return { ...t, type: "payment" };
+      }
+      // Heal synced bank transactions that were mistakenly tagged Credit Card Payment
+      if (
+        !belongsToCard &&
+        t.notes === "Synced" &&
+        t.category === "Credit Card Payment" &&
+        !isBankCreditCardPaymentSignal(t.merchant, "", undefined) &&
+        !t.merchant.toLowerCase().includes("payment to ")
+      ) {
+        const guessed = inferCategoryFromMerchant(t.merchant);
+        const healedCat = matchToUserBudgetCategory(guessed, rawBudgetCats, t.merchant, {
+          allowPaymentCategories: false,
+          unmappedFallback: guessed,
+        });
+        const healedType: "expense" | "payment" = isPaymentCategory(healedCat)
+          ? "payment"
+          : "expense";
+        healedSyncedMistaggedRows.push({
+          id: t.id,
+          category: healedCat,
+          type: healedType,
+        });
+        return { ...t, category: healedCat, type: healedType };
+      }
+      if (
+        t.category === "Debt Payment" ||
+        (t.type === "payment" && t.category === "Fees & Interest")
+      ) {
+        const nextCat = normalizeLegacyCategory(t.category, {
+          merchant: t.merchant,
+          isCardAccount: belongsToCard,
+          txType: t.type,
+        });
+        if (nextCat !== t.category) {
+          const list = legacyDebtCatIds.get(nextCat) ?? [];
+          list.push(t.id);
+          legacyDebtCatIds.set(nextCat, list);
+          return { ...t, category: nextCat };
+        }
+      }
+      if (isPaymentCategory(t.category) && t.type === "expense") {
+        paymentTypeSyncIds.push(t.id);
+        return { ...t, type: "payment" };
+      }
+      return t;
+    });
+  if (duplicateCardPaymentIds.length > 0) {
+    await supabase
+      .from("transactions")
+      .delete()
+      .in("id", duplicateCardPaymentIds);
+  }
+  if (badCardTypeOnlyIds.length > 0) {
+    await supabase
+      .from("transactions")
+      .update({ type: "payment" })
+      .in("id", badCardTypeOnlyIds);
+  }
+  for (const row of healedSyncedMistaggedRows) {
+    await supabase
+      .from("transactions")
+      .update({ category: row.category, type: row.type })
+      .eq("id", row.id);
+  }
+  for (const [nextCat, ids] of legacyDebtCatIds.entries()) {
+    await supabase
+      .from("transactions")
+      .update({ category: nextCat })
+      .in("id", ids);
+  }
+  if (paymentTypeSyncIds.length > 0) {
+    await supabase
+      .from("transactions")
+      .update({ type: "payment" })
+      .in("id", paymentTypeSyncIds);
+  }
 
   const investmentHoldings: InvestmentHolding[] = [];
   const investmentTransactions: InvestmentTransaction[] = [];
   const connections: ConnectionRecord[] = [];
+  let budgetDueDaysMeta: Record<string, number | null> = {};
+  let manualSubscriptions: ManualSubscription[] = [];
+  let hiddenSubscriptionKeys: string[] = [];
+  let dismissedAlertIds: string[] = [];
 
   for (const c of connsRes.data ?? []) {
     let creds: Record<string, unknown> = {};
@@ -607,6 +707,22 @@ export async function getFinanceState(): Promise<FinanceState> {
       creds = c.credentials_json ? (JSON.parse(c.credentials_json) as Record<string, unknown>) : {};
     } catch {
       creds = {};
+    }
+
+    if (c.provider === "app_meta") {
+      if (creds.budgetDueDays && typeof creds.budgetDueDays === "object") {
+        budgetDueDaysMeta = creds.budgetDueDays as Record<string, number | null>;
+      }
+      if (Array.isArray(creds.manualSubscriptions)) {
+        manualSubscriptions = creds.manualSubscriptions as ManualSubscription[];
+      }
+      if (Array.isArray(creds.hiddenSubscriptionKeys)) {
+        hiddenSubscriptionKeys = creds.hiddenSubscriptionKeys as string[];
+      }
+      if (Array.isArray(creds.dismissedAlertIds)) {
+        dismissedAlertIds = creds.dismissedAlertIds as string[];
+      }
+      continue;
     }
 
     if (Array.isArray(creds.investmentHoldings)) {
@@ -638,6 +754,48 @@ export async function getFinanceState(): Promise<FinanceState> {
 
   investmentTransactions.sort((a, b) => b.date.localeCompare(a.date));
 
+  const budgets: BudgetItem[] = (budgetsRes.data ?? []).map((b) => {
+    const colDue =
+      b.due_day !== undefined && b.due_day !== null ? Number(b.due_day) : null;
+    const metaDue =
+      budgetDueDaysMeta[String(b.id)] !== undefined
+        ? budgetDueDaysMeta[String(b.id)]
+        : null;
+    const catName = String(b.category ?? "");
+    const derivedSpendCat = (categoryToRewardBucket(catName) ??
+      (b.spend_category as SpendCategory) ??
+      "other") as SpendCategory;
+    return {
+      id: b.id,
+      category: catName,
+      monthlyLimit: Number(b.monthly_limit),
+      isEssential: Boolean(b.is_essential),
+      spendCategory: derivedSpendCat,
+      rollover: Boolean(b.rollover ?? false),
+      dueDay: colDue ?? metaDue,
+    };
+  });
+
+  const goals: SavingsGoal[] = (goalsRes.data ?? []).map((g) => ({
+    id: g.id,
+    name: g.name,
+    targetAmount: Number(g.target_amount),
+    currentAmount: Number(g.current_amount),
+    targetDate: g.target_date ?? null,
+    monthlyContribution: Number(g.monthly_contribution ?? 0),
+    notes: g.notes ?? "",
+    updatedAt: g.updated_at,
+  }));
+
+  const snapshots: MonthlySnapshot[] = (snapsRes.data ?? []).map((s) => ({
+    id: s.id,
+    month: s.month,
+    totalAssets: Number(s.total_assets),
+    liquidCash: Number(s.liquid_cash),
+    totalDebt: Number(s.total_debt),
+    netWorth: Number(s.net_worth),
+  }));
+
   const categoryRules: CategoryRule[] = (rulesRes.data ?? []).map((r) => ({
     id: r.id,
     merchantPattern: r.merchant_pattern,
@@ -661,6 +819,9 @@ export async function getFinanceState(): Promise<FinanceState> {
     categoryRules,
     investmentHoldings,
     investmentTransactions,
+    manualSubscriptions,
+    hiddenSubscriptionKeys,
+    dismissedAlertIds,
   };
 }
 
@@ -918,13 +1079,32 @@ export async function recordDebtPayment(
   });
   throwIfError(logErr, "Insert debt_payment_log");
 
+  const defaultPayCategory =
+    targetType === "personal"
+      ? "IOU Payment"
+      : targetType === "auto"
+      ? "Auto Loan"
+      : "Credit Card Payment";
+
+  const { data: budRows } = await supabase.from("budgets").select("category");
+  const budgetCats = (budRows ?? [])
+    .map((b) => String(b.category ?? "").trim())
+    .filter(Boolean);
+  const paymentCategory =
+    budgetCats.length > 0
+      ? matchToUserBudgetCategory(defaultPayCategory, budgetCats, targetName, {
+          allowPaymentCategories: true,
+          unmappedFallback: defaultPayCategory,
+        })
+      : defaultPayCategory;
+
   const { error: txErr } = await supabase.from("transactions").insert({
     account_id: null,
     card_id: null,
     account_name: "Primary Checking",
     date: now.slice(0, 10),
     merchant: `Payment to ${targetName}`,
-    category: "Debt Payment",
+    category: paymentCategory,
     amount: cleanAmount,
     type: "payment",
     notes: note || "Logged debt payment",
@@ -1020,8 +1200,8 @@ async function fetchCategoryRules(supabase: SupabaseClient): Promise<CategoryRul
 
 async function loadCategoryClassifier(
   supabase: SupabaseClient
-): Promise<{ rules: CategoryRule[]; model: TrainedCategoryModel }> {
-  const [rules, txRes] = await Promise.all([
+): Promise<{ rules: CategoryRule[]; model: TrainedCategoryModel; budgetCategories: string[] }> {
+  const [rules, txRes, budRes] = await Promise.all([
     fetchCategoryRules(supabase),
     supabase
       .from("transactions")
@@ -1029,31 +1209,58 @@ async function loadCategoryClassifier(
       .eq("type", "expense")
       .order("date", { ascending: false })
       .limit(1500),
+    supabase.from("budgets").select("category").order("id", { ascending: true }),
   ]);
+  const budgetCategories = (budRes.data ?? [])
+    .map((b) => String(b.category ?? "").trim())
+    .filter(Boolean);
   if (txRes.error && (txRes.error.code === "42P01" || txRes.error.code === "PGRST205")) {
-    return { rules, model: trainCategoryClassifier([], rules) };
+    return { rules, model: trainCategoryClassifier([], rules), budgetCategories };
   }
   throwIfError(txRes.error, "Fetch training transactions");
   const history = (txRes.data ?? []).map(mapTransactionRow);
-  return { rules, model: trainCategoryClassifier(history, rules) };
+  return { rules, model: trainCategoryClassifier(history, rules), budgetCategories };
 }
 
 export async function addTransaction(tx: Omit<Transaction, "id">): Promise<FinanceState> {
   const supabase = await ensureReady();
-  const { rules, model } = await loadCategoryClassifier(supabase);
-  const resolvedCategory =
-    tx.type === "expense"
+  const { rules, model, budgetCategories } = await loadCategoryClassifier(supabase);
+  const normalizedType =
+    isPaymentCategory(tx.category) || (tx.cardId != null && tx.type === "income")
+      ? "payment"
+      : tx.type;
+  const fallbackCategory =
+    normalizedType === "payment" &&
+    (tx.category === "Income" || tx.category === "Other" || tx.category === "Uncategorized")
+      ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, tx.merchant, {
+          allowPaymentCategories: true,
+          unmappedFallback: "Credit Card Payment",
+        })
+      : normalizeLegacyCategory(tx.category, {
+          merchant: tx.merchant,
+          isCardAccount: tx.cardId != null,
+          txType: normalizedType,
+        });
+  const rawResolved =
+    normalizedType === "expense"
       ? classifyExpenseTransaction(
           {
             merchant: tx.merchant,
             amount: tx.amount,
             accountName: tx.accountName,
-            fallbackCategory: tx.category,
+            fallbackCategory,
           },
           rules,
           model
         ).category
-      : tx.category;
+      : fallbackCategory;
+  const resolvedCategory =
+    budgetCategories.length > 0 && normalizedType !== "income"
+      ? matchToUserBudgetCategory(rawResolved, budgetCategories, tx.merchant, {
+          allowPaymentCategories: normalizedType === "payment",
+          unmappedFallback: rawResolved,
+        })
+      : rawResolved;
   const { error } = await supabase.from("transactions").insert({
     account_id: tx.accountId,
     card_id: tx.cardId,
@@ -1062,7 +1269,7 @@ export async function addTransaction(tx: Omit<Transaction, "id">): Promise<Finan
     merchant: tx.merchant,
     category: resolvedCategory,
     amount: tx.amount,
-    type: tx.type,
+    type: normalizedType,
     notes: tx.notes,
   });
   throwIfError(error, "Insert transaction");
@@ -1083,33 +1290,58 @@ export async function importTransactionsBulk(
 ): Promise<FinanceState> {
   const supabase = await ensureReady();
   const now = new Date().toISOString();
-  const { rules, model } = await loadCategoryClassifier(supabase);
+  const { rules, model, budgetCategories } = await loadCategoryClassifier(supabase);
 
   if (rows.length > 0) {
     const { error } = await supabase.from("transactions").insert(
-      rows.map((r) => ({
-        account_id: r.accountId ?? null,
-        card_id: r.cardId ?? null,
-        account_name: r.accountName,
-        date: r.date,
-        merchant: r.merchant,
-        category:
-          r.type === "expense"
+      rows.map((r) => {
+        const normalizedType =
+          isPaymentCategory(r.category) || (r.cardId != null && r.type === "income")
+            ? "payment"
+            : r.type;
+        const baseCat =
+          normalizedType === "payment" &&
+          (r.category === "Income" || r.category === "Other" || r.category === "Uncategorized")
+            ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, r.merchant, {
+                allowPaymentCategories: true,
+                unmappedFallback: "Credit Card Payment",
+              })
+            : normalizeLegacyCategory(r.category, {
+                merchant: r.merchant,
+                isCardAccount: r.cardId != null,
+                txType: normalizedType,
+              });
+        const classified =
+          normalizedType === "expense"
             ? classifyExpenseTransaction(
                 {
                   merchant: r.merchant,
                   amount: Math.abs(r.amount),
                   accountName: r.accountName,
-                  fallbackCategory: r.category,
+                  fallbackCategory: baseCat,
                 },
                 rules,
                 model
               ).category
-            : r.category,
-        amount: Math.abs(r.amount),
-        type: r.type,
-        notes: "CSV Import",
-      }))
+            : baseCat;
+        return {
+          account_id: r.accountId ?? null,
+          card_id: r.cardId ?? null,
+          account_name: r.accountName,
+          date: r.date,
+          merchant: r.merchant,
+          category:
+            budgetCategories.length > 0 && normalizedType !== "income"
+              ? matchToUserBudgetCategory(classified, budgetCategories, r.merchant, {
+                  allowPaymentCategories: normalizedType === "payment",
+                  unmappedFallback: classified,
+                })
+              : classified,
+          amount: Math.abs(r.amount),
+          type: normalizedType,
+          notes: "CSV Import",
+        };
+      })
     );
     throwIfError(error, "Bulk import transactions");
   }
@@ -1131,10 +1363,71 @@ export async function importTransactionsBulk(
   return getFinanceState();
 }
 
+async function saveBudgetDueDayMeta(
+  supabase: SupabaseClient,
+  budgetId: number,
+  dueDay: number | null
+): Promise<void> {
+  const now = new Date().toISOString();
+  const { data: existingRow } = await supabase
+    .from("connections")
+    .select("id, credentials_json")
+    .eq("provider", "app_meta")
+    .maybeSingle();
+
+  let creds: { budgetDueDays?: Record<string, number | null> } = {};
+  if (existingRow?.credentials_json) {
+    try {
+      creds = JSON.parse(existingRow.credentials_json) as {
+        budgetDueDays?: Record<string, number | null>;
+      };
+    } catch {
+      creds = {};
+    }
+  }
+  const budgetDueDays = { ...(creds.budgetDueDays ?? {}) };
+  if (dueDay === null) {
+    delete budgetDueDays[String(budgetId)];
+  } else {
+    budgetDueDays[String(budgetId)] = dueDay;
+  }
+  const payloadJson = JSON.stringify({ ...creds, budgetDueDays });
+  if (existingRow) {
+    await supabase
+      .from("connections")
+      .update({ credentials_json: payloadJson, last_synced_at: now })
+      .eq("id", existingRow.id);
+  } else {
+    await supabase.from("connections").insert({
+      provider: "app_meta",
+      label: "App Metadata",
+      credentials_json: payloadJson,
+      last_synced_at: now,
+      status: "active",
+      created_at: now,
+    });
+  }
+}
+
 export async function upsertBudgetItem(
   item: Partial<BudgetItem> & { id?: number }
 ): Promise<FinanceState> {
   const supabase = await ensureReady();
+  const normalizedDueDay =
+    item.dueDay === undefined
+      ? undefined
+      : item.dueDay === null
+      ? null
+      : Math.max(1, Math.min(31, Math.round(Number(item.dueDay))));
+
+  const isMissingDueColErr = (err: { code?: string; message?: string } | null) =>
+    Boolean(
+      err &&
+        (err.code === "42703" ||
+          err.code === "PGRST204" ||
+          (err.message ?? "").includes("due_day"))
+    );
+
   if (item.id) {
     const { data: existing } = await supabase
       .from("budgets")
@@ -1142,33 +1435,73 @@ export async function upsertBudgetItem(
       .eq("id", item.id)
       .maybeSingle();
     if (existing) {
+      const nextCategory = item.category ?? existing.category;
+      const derivedSpendCat = categoryToRewardBucket(nextCategory) ?? "other";
       const payload: Record<string, unknown> = {
-        category: item.category ?? existing.category,
+        category: nextCategory,
         monthly_limit: item.monthlyLimit ?? existing.monthly_limit,
         is_essential: item.isEssential !== undefined ? item.isEssential : existing.is_essential,
-        spend_category: item.spendCategory ?? existing.spend_category,
+        spend_category: item.spendCategory ?? derivedSpendCat,
       };
       if (item.rollover !== undefined || "rollover" in existing) {
         payload.rollover = item.rollover !== undefined ? item.rollover : Boolean(existing.rollover);
       }
-      const { error } = await supabase
-        .from("budgets")
-        .update(payload)
-        .eq("id", item.id);
+      if (normalizedDueDay !== undefined) {
+        payload.due_day = normalizedDueDay;
+      }
+
+      let { error } = await supabase.from("budgets").update(payload).eq("id", item.id);
+      if (isMissingDueColErr(error)) {
+        delete payload.due_day;
+        ({ error } = await supabase.from("budgets").update(payload).eq("id", item.id));
+      }
       throwIfError(error, "Update budget");
+      if (normalizedDueDay !== undefined) {
+        await saveBudgetDueDayMeta(supabase, item.id, normalizedDueDay);
+      }
+      if (existing.category && existing.category !== nextCategory) {
+        await supabase
+          .from("transactions")
+          .update({ category: nextCategory })
+          .eq("category", existing.category);
+        await supabase
+          .from("category_rules")
+          .update({ category: nextCategory })
+          .eq("category", existing.category);
+      }
     }
   } else {
+    const nextCategory = item.category ?? "New Category";
+    const derivedSpendCat = categoryToRewardBucket(nextCategory) ?? "other";
     const payload: Record<string, unknown> = {
-      category: item.category ?? "New Category",
+      category: nextCategory,
       monthly_limit: item.monthlyLimit ?? 100,
       is_essential: item.isEssential ?? true,
-      spend_category: item.spendCategory ?? "other",
+      spend_category: item.spendCategory ?? derivedSpendCat,
     };
     if (item.rollover !== undefined) {
       payload.rollover = item.rollover;
     }
-    const { error } = await supabase.from("budgets").insert(payload);
+    if (normalizedDueDay !== undefined) {
+      payload.due_day = normalizedDueDay;
+    }
+    let { data: inserted, error } = await supabase
+      .from("budgets")
+      .insert(payload)
+      .select("id")
+      .single();
+    if (isMissingDueColErr(error)) {
+      delete payload.due_day;
+      ({ data: inserted, error } = await supabase
+        .from("budgets")
+        .insert(payload)
+        .select("id")
+        .single());
+    }
     throwIfError(error, "Insert budget");
+    if (inserted?.id && normalizedDueDay !== undefined) {
+      await saveBudgetDueDayMeta(supabase, inserted.id, normalizedDueDay);
+    }
   }
   return getFinanceState();
 }
@@ -1319,6 +1652,8 @@ export interface SyncedCardInput {
   creditLimit: number;
   apr?: number;
   minPayment?: number;
+  dueDay?: number;
+  statementDay?: number;
   provider: "simplefin" | "plaid";
 }
 
@@ -1457,7 +1792,7 @@ export async function applySyncedData(
   for (const c of cards) {
     const { data: existing } = await supabase
       .from("credit_cards")
-      .select("id, name, apr, min_payment, credit_limit")
+      .select("id, name, apr, min_payment, credit_limit, due_day, statement_day")
       .eq("external_id", c.externalId)
       .maybeSingle();
 
@@ -1475,7 +1810,10 @@ export async function applySyncedData(
           balance: c.balance,
           credit_limit: c.creditLimit > 0 ? c.creditLimit : existing.credit_limit,
           apr: c.apr && c.apr > 0 ? c.apr : existing.apr,
-          min_payment: c.minPayment && c.minPayment > 0 ? c.minPayment : existing.min_payment,
+          min_payment:
+            typeof c.minPayment === "number" ? c.minPayment : existing.min_payment,
+          due_day: c.dueDay ?? existing.due_day,
+          statement_day: c.statementDay ?? existing.statement_day,
           connection_status: c.provider,
           last_synced_at: now,
         })
@@ -1493,8 +1831,8 @@ export async function applySyncedData(
           credit_limit: c.creditLimit,
           apr: c.apr ?? 21.99,
           min_payment: c.minPayment ?? Math.max(25, Math.round(c.balance * 0.025)),
-          due_day: 15,
-          statement_day: 20,
+          due_day: c.dueDay ?? 15,
+          statement_day: c.statementDay ?? 20,
           rewards_json: inferSyncedCardRewards(c.name, c.issuer),
           color: "#14533c",
           connection_status: c.provider,
@@ -1510,38 +1848,76 @@ export async function applySyncedData(
   }
 
   if (txs.length > 0) {
-    const { rules, model } = await loadCategoryClassifier(supabase);
-    const { error } = await supabase.from("transactions").upsert(
-      txs.map((t) => {
+    const { rules, model, budgetCategories } = await loadCategoryClassifier(supabase);
+    const txRowsToUpsert = txs
+      .filter((t) => {
         const finalAcctName = syncedAccountNameMap.get(t.accountName) ?? t.accountName;
+        const cardId = syncedCardIdByName.get(finalAcctName) ?? null;
+        if (
+          cardId != null &&
+          (t.type === "payment" || isCreditCardPaymentSignal(t.merchant, t.category))
+        ) {
+          return false;
+        }
+        return true;
+      })
+      .map((t) => {
+        const finalAcctName = syncedAccountNameMap.get(t.accountName) ?? t.accountName;
+        const cardId = syncedCardIdByName.get(finalAcctName) ?? null;
+        const normalizedType =
+          isPaymentCategory(t.category) || (cardId != null && t.type === "income")
+            ? "payment"
+            : t.type;
+        const baseCat =
+          normalizedType === "payment" &&
+          (t.category === "Income" || t.category === "Other" || t.category === "Uncategorized")
+            ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, t.merchant, {
+                allowPaymentCategories: true,
+                unmappedFallback: "Credit Card Payment",
+              })
+            : normalizeLegacyCategory(t.category, {
+                merchant: t.merchant,
+                isCardAccount: cardId != null,
+                txType: normalizedType,
+              });
+        const classified =
+          normalizedType === "expense"
+            ? classifyExpenseTransaction(
+                {
+                  merchant: t.merchant,
+                  amount: t.amount,
+                  accountName: finalAcctName,
+                  fallbackCategory: baseCat,
+                },
+                rules,
+                model
+              ).category
+            : baseCat;
         return {
           external_id: t.externalId,
           account_id: syncedBankIdByName.get(finalAcctName) ?? null,
-          card_id: syncedCardIdByName.get(finalAcctName) ?? null,
+          card_id: cardId,
           account_name: finalAcctName,
           date: t.date,
           merchant: t.merchant,
           category:
-            t.type === "expense"
-              ? classifyExpenseTransaction(
-                  {
-                    merchant: t.merchant,
-                    amount: t.amount,
-                    accountName: finalAcctName,
-                    fallbackCategory: t.category,
-                  },
-                  rules,
-                  model
-                ).category
-              : t.category,
+            budgetCategories.length > 0 && normalizedType !== "income"
+              ? matchToUserBudgetCategory(classified, budgetCategories, t.merchant, {
+                  allowPaymentCategories: normalizedType === "payment",
+                  unmappedFallback: classified,
+                })
+              : classified,
           amount: t.amount,
-          type: t.type,
+          type: normalizedType,
           notes: "Synced",
         };
-      }),
-      { onConflict: "external_id", ignoreDuplicates: true }
-    );
-    throwIfError(error, "Upsert synced transactions");
+      });
+    if (txRowsToUpsert.length > 0) {
+      const { error } = await supabase
+        .from("transactions")
+        .upsert(txRowsToUpsert, { onConflict: "external_id", ignoreDuplicates: true });
+      throwIfError(error, "Upsert synced transactions");
+    }
   }
 
   if (autoLoan) {
@@ -1587,6 +1963,9 @@ export async function recategorizeTransaction(
     .maybeSingle();
 
   const updatePayload: Record<string, unknown> = { category, splits_json: null };
+  if (isPaymentCategory(category)) {
+    updatePayload.type = "payment";
+  }
   if (currentTx && (currentTx.notes === "Synced" || currentTx.notes === "CSV Import")) {
     updatePayload.notes = "User categorized";
   }
@@ -1609,11 +1988,11 @@ export async function recategorizeTransaction(
     );
     throwIfError(ruleErr, "Save category rule");
 
-    // Re-apply rule to existing unsplit expense transactions matching the pattern
+    // Re-apply rule to existing unsplit transactions matching the pattern
     const { data: allExpenses, error: listErr } = await supabase
       .from("transactions")
-      .select("id, merchant, splits_json")
-      .eq("type", "expense");
+      .select("id, merchant, splits_json, type")
+      .in("type", ["expense", "payment"]);
     throwIfError(listErr, "List expenses for rule");
 
     const matchingIds = (allExpenses ?? [])
@@ -1626,9 +2005,13 @@ export async function recategorizeTransaction(
       .map((t) => t.id);
 
     if (matchingIds.length > 0) {
+      const bulkUpdate: Record<string, unknown> = { category };
+      if (isPaymentCategory(category)) {
+        bulkUpdate.type = "payment";
+      }
       const { error: bulkErr } = await supabase
         .from("transactions")
-        .update({ category })
+        .update(bulkUpdate)
         .in("id", matchingIds);
       throwIfError(bulkErr, "Apply category rule to matching transactions");
     }
@@ -1869,5 +2252,163 @@ export async function deleteManualHolding(id: string): Promise<FinanceState> {
     })
     .eq("id", existingRow.id);
   throwIfError(error, "Delete manual holding");
+  return getFinanceState();
+}
+
+interface AppMetaCreds {
+  budgetDueDays?: Record<string, number | null>;
+  manualSubscriptions?: ManualSubscription[];
+  hiddenSubscriptionKeys?: string[];
+  dismissedAlertIds?: string[];
+}
+
+async function readAppMeta(supabase: SupabaseClient): Promise<{
+  rowId: number | null;
+  creds: AppMetaCreds;
+}> {
+  const { data: existingRow, error } = await supabase
+    .from("connections")
+    .select("id, credentials_json")
+    .eq("provider", "app_meta")
+    .maybeSingle();
+  throwIfError(error, "Fetch app metadata");
+  let creds: AppMetaCreds = {};
+  if (existingRow?.credentials_json) {
+    try {
+      creds = JSON.parse(existingRow.credentials_json) as AppMetaCreds;
+    } catch {
+      creds = {};
+    }
+  }
+  return { rowId: existingRow?.id ?? null, creds };
+}
+
+async function writeAppMeta(
+  supabase: SupabaseClient,
+  rowId: number | null,
+  creds: AppMetaCreds
+): Promise<void> {
+  const now = new Date().toISOString();
+  const payloadJson = JSON.stringify(creds);
+  if (rowId !== null) {
+    const { error } = await supabase
+      .from("connections")
+      .update({ credentials_json: payloadJson, last_synced_at: now })
+      .eq("id", rowId);
+    throwIfError(error, "Update app metadata");
+  } else {
+    const { error } = await supabase.from("connections").insert({
+      provider: "app_meta",
+      label: "App Metadata",
+      credentials_json: payloadJson,
+      last_synced_at: now,
+      status: "active",
+      created_at: now,
+    });
+    throwIfError(error, "Insert app metadata");
+  }
+}
+
+export async function upsertManualSubscription(
+  input: Omit<ManualSubscription, "id"> & { id?: string }
+): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const { rowId, creds } = await readAppMeta(supabase);
+
+  const name = String(input.name || "").trim();
+  if (!name) throw new Error("Subscription name is required");
+
+  const list = Array.isArray(creds.manualSubscriptions)
+    ? [...creds.manualSubscriptions]
+    : [];
+  const hidden = new Set(
+    Array.isArray(creds.hiddenSubscriptionKeys) ? creds.hiddenSubscriptionKeys : []
+  );
+
+  const id = input.id?.trim() || `manual-sub:${Date.now()}`;
+  const entry: ManualSubscription = {
+    id,
+    name,
+    amount: Math.max(0, Math.round(Number(input.amount || 0) * 100) / 100),
+    cadence:
+      input.cadence === "weekly" || input.cadence === "annual"
+        ? input.cadence
+        : "monthly",
+    group: String(input.group || "Memberships & Other").trim(),
+    accountName: String(input.accountName || "Manual").trim(),
+    nextDate: input.nextDate?.trim() || null,
+    domain: input.domain?.trim() || null,
+    replacesMerchantKey: input.replacesMerchantKey?.trim() || null,
+  };
+
+  if (entry.replacesMerchantKey) {
+    hidden.add(entry.replacesMerchantKey);
+  }
+
+  const idx = list.findIndex((s) => s.id === id);
+  if (idx >= 0) {
+    list[idx] = entry;
+  } else {
+    list.push(entry);
+  }
+
+  await writeAppMeta(supabase, rowId, {
+    ...creds,
+    manualSubscriptions: list,
+    hiddenSubscriptionKeys: Array.from(hidden),
+  });
+  return getFinanceState();
+}
+
+export async function updateSubscriptionVisibility(opts: {
+  id?: string;
+  merchantKey?: string;
+  restoreMerchantKey?: string;
+  restoreAll?: boolean;
+  dismissAlertId?: string;
+  restoreAlertId?: string;
+  restoreAllAlerts?: boolean;
+}): Promise<FinanceState> {
+  const supabase = await ensureReady();
+  const { rowId, creds } = await readAppMeta(supabase);
+
+  let list = Array.isArray(creds.manualSubscriptions)
+    ? [...creds.manualSubscriptions]
+    : [];
+  const hidden = new Set(
+    Array.isArray(creds.hiddenSubscriptionKeys) ? creds.hiddenSubscriptionKeys : []
+  );
+  const dismissedAlerts = new Set(
+    Array.isArray(creds.dismissedAlertIds) ? creds.dismissedAlertIds : []
+  );
+
+  if (opts.id) {
+    list = list.filter((s) => s.id !== opts.id);
+  }
+  if (opts.merchantKey) {
+    hidden.add(opts.merchantKey);
+  }
+  if (opts.restoreMerchantKey) {
+    hidden.delete(opts.restoreMerchantKey);
+  }
+  if (opts.restoreAll) {
+    hidden.clear();
+  }
+  if (opts.dismissAlertId) {
+    dismissedAlerts.add(opts.dismissAlertId);
+  }
+  if (opts.restoreAlertId) {
+    dismissedAlerts.delete(opts.restoreAlertId);
+  }
+  if (opts.restoreAllAlerts) {
+    dismissedAlerts.clear();
+  }
+
+  await writeAppMeta(supabase, rowId, {
+    ...creds,
+    manualSubscriptions: list,
+    hiddenSubscriptionKeys: Array.from(hidden),
+    dismissedAlertIds: Array.from(dismissedAlerts),
+  });
   return getFinanceState();
 }

@@ -1,4 +1,5 @@
 import type { CategoryRule, Transaction } from "./types.ts";
+import { EXCLUDED_TRAINING_CATEGORIES } from "./categories.ts";
 import {
   getEffectiveSplits,
   guessKeywordCategory,
@@ -22,16 +23,6 @@ export interface TrainedCategoryModel {
   vocabularySize: number;
   merchantTokensKnown: Set<string>;
 }
-
-const EXCLUDED_TRAINING_CATEGORIES = new Set([
-  "",
-  "Uncategorized",
-  "Other",
-  "Income",
-  "Debt Payment",
-  "Credit Card Payment",
-  "Transfer",
-]);
 
 const LAPLACE_ALPHA = 0.5;
 

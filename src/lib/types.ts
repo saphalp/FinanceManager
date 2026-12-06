@@ -174,6 +174,18 @@ export interface InvestmentTransaction {
   amount: number;
 }
 
+export interface ManualSubscription {
+  id: string;
+  name: string;
+  amount: number;
+  cadence: "weekly" | "monthly" | "annual";
+  group: string;
+  accountName: string;
+  nextDate?: string | null;
+  domain?: string | null;
+  replacesMerchantKey?: string | null;
+}
+
 export interface ConnectionRecord {
   id: number;
   provider: "simplefin" | "plaid";
@@ -225,6 +237,7 @@ export interface BudgetItem {
   isEssential: boolean;
   spendCategory: SpendCategory;
   rollover?: boolean;
+  dueDay?: number | null;
 }
 
 export interface SavingsGoal {
@@ -263,4 +276,7 @@ export interface FinanceState {
   categoryRules: CategoryRule[];
   investmentHoldings?: InvestmentHolding[];
   investmentTransactions?: InvestmentTransaction[];
+  manualSubscriptions?: ManualSubscription[];
+  hiddenSubscriptionKeys?: string[];
+  dismissedAlertIds?: string[];
 }

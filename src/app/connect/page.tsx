@@ -25,9 +25,11 @@ export default function ConnectAccountsPage() {
   const {
     state,
     saving,
+    autoSyncing,
     clearDummyData,
     exchangePlaidPublicToken,
     syncConnection,
+    syncAllConnectionsNow,
     deleteConnection,
   } = useFinance();
 
@@ -212,9 +214,27 @@ export default function ConnectAccountsPage() {
 
       {/* Connected Institutions */}
       <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
-        <h2 className="text-base font-semibold text-[#171614]">
-          Connected Institutions
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-[#171614]">
+              Connected Institutions
+            </h2>
+            <p className="mt-0.5 text-xs text-[#6d6a64]">
+              Connections auto-sync in the background every 30 minutes when open, plus daily via cron.
+            </p>
+          </div>
+          {state.connections.length > 0 && (
+            <button
+              type="button"
+              onClick={() => syncAllConnectionsNow(true)}
+              disabled={autoSyncing || saving}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#e4e1da] bg-[#f7f6f2] px-3 py-1.5 text-xs font-medium text-[#171614] hover:bg-[#efede7] disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${autoSyncing ? "animate-spin text-[#14533c]" : ""}`} />
+              {autoSyncing ? "Syncing All..." : "Sync All Now"}
+            </button>
+          )}
+        </div>
         {state.connections.length === 0 ? (
           <p className="mt-3 text-sm text-[#6d6a64]">
             No institutions linked yet. Click <strong>Connect Bank or Card</strong> above to link an account.

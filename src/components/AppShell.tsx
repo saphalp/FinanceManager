@@ -1,6 +1,6 @@
 "use client";
 
-import React from"react";
+import React, { useEffect, useState } from "react";
 import Link from"next/link";
 import { usePathname, useRouter } from"next/navigation";
 import {
@@ -13,15 +13,19 @@ import {
   Lock,
   Calendar,
   TrendingUp,
+  RefreshCw,
+  Repeat,
 } from "lucide-react";
 import { useFinance } from "./FinanceProvider";
 import { FinanceChatWidget } from "./FinanceChatWidget";
 import { fmtCurrency } from"@/lib/format";
+import { formatRelativeSyncAge, getLatestSyncTimestamp } from "@/lib/sync-utils";
 import { TimeRangePreset } from"@/lib/types";
 
 const PRIMARY_NAV = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/transactions", label: "Transactions", icon: ArrowLeftRight },
+  { href: "/subscriptions", label: "Subscriptions", icon: Repeat },
   { href: "/stocks", label: "Stocks", icon: TrendingUp },
   { href: "/budgets", label: "Budgets", icon: PieChart },
   { href: "/debts", label: "Debts", icon: CreditCard },
@@ -43,7 +47,29 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { state, saving, error, timeRange, setTimeRange, dateBounds } = useFinance();
+  const {
+    state,
+    saving,
+    autoSyncing,
+    error,
+    todayIso,
+    timeRange,
+    setTimeRange,
+    dateBounds,
+    syncAllConnectionsNow,
+  } = useFinance();
+  const [nowMs, setNowMs] = useState<number | null>(null);
+
+  useEffect(() => {
+    const id = setTimeout(() => setNowMs(Date.now()), 0);
+    const interval = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => {
+      clearTimeout(id);
+      clearInterval(interval);
+    };
+  }, []);
+
+  const latestSyncIso = state ? getLatestSyncTimestamp(state.connections) : null;
 
   const handleLock = async () => {
     await fetch("/api/auth", { method: "DELETE" });
@@ -231,8 +257,29 @@ export function AppShell({
             </div>
 
             <div className="flex items-center gap-3 text-xs text-stone-500">
+              {state && state.connections.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => syncAllConnectionsNow(true)}
+                  disabled={autoSyncing || saving}
+                  title="Auto-syncs every 30 minutes when open; click to sync all connections now"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-[#e4e1da] bg-[#f7f6f2] px-2 py-1 text-[11px] font-medium text-[#4a4843] transition hover:bg-[#efede7] disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-3 w-3 ${autoSyncing ? "animate-spin text-[#14533c]" : "text-stone-400"}`} />
+                  <span>
+                    {autoSyncing
+                      ? "Syncing..."
+                      : nowMs !== null
+                      ? formatRelativeSyncAge(latestSyncIso, nowMs)
+                      : "Synced"}
+                  </span>
+                </button>
+              )}
               <span className="font-mono tabular-nums">
                 {dateBounds.startDate} – {dateBounds.endDate}
+              </span>
+              <span className="hidden rounded border border-[#e4e1da] bg-[#f7f6f2] px-1.5 py-0.5 font-mono text-[11px] text-[#4a4843] tabular-nums sm:inline">
+                Today {todayIso}
               </span>
               <div className="hidden items-center gap-2 sm:flex lg:hidden">
                 {SECONDARY_LINKS.map((l) => (

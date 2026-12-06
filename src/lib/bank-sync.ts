@@ -2,6 +2,7 @@ import {
   applySyncedData,
   deleteConnection,
   getConnectionsWithSecrets,
+  getFinanceState,
   saveConnection,
   SyncedAutoLoanInput,
   SyncedBankInput,
@@ -10,17 +11,37 @@ import {
   updateConnectionCredentials,
 } from "./db";
 import { AccountType, FinanceState, InvestmentHolding, InvestmentTransaction } from "./types";
-import { guessKeywordCategory } from "./spending-engine";
+import {
+  inferCategoryFromMerchant,
+  isBankCreditCardPaymentSignal,
+  isPaymentCategory,
+  shouldSkipSyncedCardPayment,
+} from "./categories";
 import { normalizeSecurityType } from "./investments-engine";
+import { AUTO_SYNC_INTERVAL_MINUTES, isConnectionStale } from "./sync-utils";
 
-function mapPlaidCategory(primary?: string, fallbackName?: string): string {
+function mapPlaidCategory(primary?: string, fallbackName?: string, detailed?: string): string {
+  const det = (detailed ?? "").toUpperCase();
+  if (det.includes("CREDIT_CARD_PAYMENT")) return "Credit Card Payment";
+  if (det.includes("CAR_PAYMENT")) return "Auto Loan";
+  if (det.includes("MORTGAGE_PAYMENT")) return "Rent & Housing";
+
   if (primary) {
     const p = primary.toUpperCase();
+    const f = (fallbackName ?? "").toLowerCase();
     if (p.includes("FOOD_AND_DRINK")) {
-      return fallbackName?.toLowerCase().includes("grocer") ||
-        fallbackName?.toLowerCase().includes("market")
+      return f.includes("grocer") || f.includes("market")
         ? "Groceries & Household"
         : "Dining & Coffee";
+    }
+    if (p.includes("LOAN_PAYMENTS")) {
+      if (f.includes("auto loan") || f.includes("car loan") || /\bauto\b/.test(f)) return "Auto Loan";
+      if (f.includes("mortgage") || f.includes("rent")) return "Rent & Housing";
+      if (f.includes("iou") || f.includes("personal")) return "IOU Payment";
+      if (isBankCreditCardPaymentSignal(fallbackName ?? "", "", det || p)) {
+        return "Credit Card Payment";
+      }
+      return inferCategoryFromMerchant(fallbackName ?? "");
     }
     if (p.includes("TRANSPORTATION")) return "Gas & Auto Insurance";
     if (p.includes("RENT_AND_UTILITIES")) return "Utilities, Phone & Internet";
@@ -28,7 +49,7 @@ function mapPlaidCategory(primary?: string, fallbackName?: string): string {
     if (p.includes("GENERAL_MERCHANDISE")) return "Shopping & Personal";
     if (p.includes("MEDICAL")) return "Health & Gym";
   }
-  return guessKeywordCategory(fallbackName ?? "");
+  return inferCategoryFromMerchant(fallbackName ?? "");
 }
 
 function isCreditCardName(name: string): boolean {
@@ -126,7 +147,8 @@ export async function syncSimpleFinConnection(connectionId: number): Promise<Fin
     const last4Match = acct.name.match(/(\d{4})\b/);
     const last4 = last4Match ? last4Match[1] : "0000";
 
-    if (isCreditCardName(acct.name) || bal < 0) {
+    const isCardAccount = isCreditCardName(acct.name) || bal < 0;
+    if (isCardAccount) {
       cards.push({
         externalId: extId,
         name: acct.name,
@@ -167,14 +189,39 @@ export async function syncSimpleFinConnection(connectionId: number): Promise<Fin
       const amt = Number.parseFloat(t.amount) || 0;
       if (amt === 0) continue;
       const dateStr = new Date(t.posted * 1000).toISOString().slice(0, 10);
+      const isCardInflow = isCardAccount && amt > 0;
+      const guessedCat = inferCategoryFromMerchant(t.description);
+      // Do not pull payment transactions from credit cards; only keep bank-side payments
+      if (
+        shouldSkipSyncedCardPayment({
+          isCardAccount,
+          isInflow: isCardInflow,
+          merchant: t.description,
+          category: guessedCat,
+        })
+      ) {
+        continue;
+      }
+      const isBankCardPayment =
+        !isCardAccount &&
+        amt < 0 &&
+        (isBankCreditCardPaymentSignal(t.description, guessedCat) ||
+          isPaymentCategory(guessedCat));
+      const inferredCategory = isBankCardPayment ? "Credit Card Payment" : guessedCat;
+      const txType: "expense" | "income" | "payment" =
+        isCardInflow || isBankCardPayment || isPaymentCategory(inferredCategory)
+          ? "payment"
+          : amt > 0
+          ? "income"
+          : "expense";
       txs.push({
         externalId: `sf-tx:${t.id}`,
         accountName: acct.name,
         date: dateStr,
         merchant: t.description,
-        category: guessKeywordCategory(t.description),
+        category: inferredCategory,
         amount: Math.abs(amt),
-        type: amt > 0 ? "income" : "expense",
+        type: txType,
       });
     }
   }
@@ -204,6 +251,7 @@ export async function createPlaidLinkToken(options?: {
 }): Promise<string> {
   const { baseUrl, clientId, secret } = getPlaidBase();
   const redirectUri = process.env.PLAID_REDIRECT_URI?.trim();
+  const webhookUrl = process.env.PLAID_WEBHOOK_URL?.trim();
   const payload: Record<string, unknown> = {
     client_id: clientId,
     secret,
@@ -212,6 +260,7 @@ export async function createPlaidLinkToken(options?: {
     country_codes: ["US"],
     language: "en",
     ...(redirectUri ? { redirect_uri: redirectUri } : {}),
+    ...(webhookUrl ? { webhook: webhookUrl } : {}),
   };
 
   if (options?.accessToken) {
@@ -301,8 +350,11 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
     throw new Error(acctJson.error_message || "Plaid balance sync failed");
   }
 
-  // 2. Optional liabilities (credit card APR & minimum payment)
-  const creditLiabilities = new Map<string, { apr?: number; minPayment?: number }>();
+  // 2. Optional liabilities (credit card APR, minimum payment, due date & statement date)
+  const creditLiabilities = new Map<
+    string,
+    { apr?: number; minPayment?: number; dueDay?: number; statementDay?: number }
+  >();
   try {
     const liabRes = await fetch(`${baseUrl}/liabilities/get`, {
       method: "POST",
@@ -314,10 +366,17 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
         liabilities?: {
           credit?: Array<{
             account_id: string;
-            minimum_payment_amount?: number;
+            minimum_payment_amount?: number | null;
+            next_payment_due_date?: string | null;
+            last_statement_issue_date?: string | null;
             aprs?: Array<{ apr_percentage?: number; apr_type?: string }>;
           }>;
         };
+      };
+      const parseDayOfMonth = (iso?: string | null): number | undefined => {
+        if (!iso || !/^\d{4}-\d{2}-\d{2}/.test(iso)) return undefined;
+        const day = Number.parseInt(iso.slice(8, 10), 10);
+        return day >= 1 && day <= 31 ? day : undefined;
       };
       for (const cl of liabJson.liabilities?.credit ?? []) {
         const purchaseApr =
@@ -325,7 +384,12 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
           cl.aprs?.[0]?.apr_percentage;
         creditLiabilities.set(cl.account_id, {
           apr: purchaseApr,
-          minPayment: cl.minimum_payment_amount ?? undefined,
+          minPayment:
+            typeof cl.minimum_payment_amount === "number"
+              ? cl.minimum_payment_amount
+              : undefined,
+          dueDay: parseDayOfMonth(cl.next_payment_due_date),
+          statementDay: parseDayOfMonth(cl.last_statement_issue_date),
         });
       }
     }
@@ -350,8 +414,12 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
     return trimmed;
   };
   const accountNameById = new Map<string, string>();
+  const creditAccountIds = new Set<string>();
   for (const a of acctJson.accounts ?? []) {
     accountNameById.set(a.account_id, resolvePlaidName(a));
+    if (a.type === "credit" || a.subtype === "credit card") {
+      creditAccountIds.add(a.account_id);
+    }
   }
 
   let hasMore = true;
@@ -377,21 +445,61 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
         name: string;
         merchant_name?: string;
         amount: number;
-        personal_finance_category?: { primary?: string };
+        personal_finance_category?: { primary?: string; detailed?: string };
       }>;
       next_cursor?: string;
       has_more?: boolean;
     };
     for (const t of txJson.added ?? []) {
       const desc = t.merchant_name || t.name;
+      const isCardAccount = creditAccountIds.has(t.account_id);
+      const pfc = (t.personal_finance_category?.primary ?? "").toUpperCase();
+      const pfcDetailed = (t.personal_finance_category?.detailed ?? "").toUpperCase();
+      const mappedCat = mapPlaidCategory(
+        t.personal_finance_category?.primary,
+        desc,
+        t.personal_finance_category?.detailed
+      );
+      const isCardInflow = isCardAccount && t.amount < 0;
+
+      // Do not pull payment transactions from credit cards; only keep bank-side payments
+      if (
+        shouldSkipSyncedCardPayment({
+          isCardAccount,
+          isInflow: isCardInflow,
+          merchant: desc,
+          category: mappedCat,
+          pfcPrimary: pfc,
+        })
+      ) {
+        continue;
+      }
+
+      let txType: "expense" | "income" | "payment" =
+        t.amount < 0 ? "income" : "expense";
+      let finalCategory = mappedCat;
+
+      if (isCardInflow) {
+        // Non-payment credit card inflows (e.g. merchant refund) reduce debt — never income
+        txType = "payment";
+      } else if (
+        !isCardAccount &&
+        t.amount > 0 &&
+        (isPaymentCategory(mappedCat) ||
+          isBankCreditCardPaymentSignal(desc, mappedCat, pfcDetailed || pfc))
+      ) {
+        txType = "payment";
+        finalCategory = isPaymentCategory(mappedCat) ? mappedCat : "Credit Card Payment";
+      }
+
       txs.push({
         externalId: `plaid-tx:${t.transaction_id}`,
         accountName: accountNameById.get(t.account_id) || conn.label,
         date: t.date,
         merchant: desc,
-        category: mapPlaidCategory(t.personal_finance_category?.primary, desc),
+        category: finalCategory,
         amount: Math.abs(t.amount),
-        type: t.amount < 0 ? "income" : "expense",
+        type: txType,
       });
     }
     cursor = txJson.next_cursor || cursor;
@@ -588,6 +696,8 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
         creditLimit: a.balances.limit ?? 5000,
         apr: liab?.apr,
         minPayment: liab?.minPayment,
+        dueDay: liab?.dueDay,
+        statementDay: liab?.statementDay,
         provider: "plaid",
       });
     } else if (a.type === "loan" && (a.subtype === "auto" || a.name.toLowerCase().includes("auto"))) {
@@ -642,4 +752,108 @@ export async function disconnectAndDeleteConnection(
     }
   }
   return deleteConnection(connectionId, deleteSyncedData);
+}
+
+export interface SyncAllResult {
+  syncedCount: number;
+  skippedCount: number;
+  errors: Array<{ id: number; label: string; error: string }>;
+  state: FinanceState;
+}
+
+declare global {
+  var __pocketMoneySyncPromise: Promise<SyncAllResult> | undefined;
+}
+
+async function runSyncAllConnections(options?: {
+  minAgeMinutes?: number;
+  force?: boolean;
+}): Promise<SyncAllResult> {
+  const minAge = options?.force ? 0 : (options?.minAgeMinutes ?? AUTO_SYNC_INTERVAL_MINUTES);
+  const stored = await getConnectionsWithSecrets();
+  const syncable = stored.filter(
+    (c) => c.provider === "plaid" || c.provider === "simplefin"
+  );
+
+  let syncedCount = 0;
+  let skippedCount = 0;
+  const errors: Array<{ id: number; label: string; error: string }> = [];
+  let latestState: FinanceState | null = null;
+
+  for (const conn of syncable) {
+    if (!isConnectionStale(conn.lastSyncedAt, minAge)) {
+      skippedCount++;
+      continue;
+    }
+    try {
+      if (conn.provider === "plaid") {
+        latestState = await syncPlaidConnection(conn.id);
+      } else {
+        latestState = await syncSimpleFinConnection(conn.id);
+      }
+      syncedCount++;
+    } catch (err) {
+      errors.push({
+        id: conn.id,
+        label: conn.label,
+        error: err instanceof Error ? err.message : "Sync failed",
+      });
+    }
+  }
+
+  const state = latestState ?? (await getFinanceState());
+  return { syncedCount, skippedCount, errors, state };
+}
+
+export async function syncAllConnections(options?: {
+  minAgeMinutes?: number;
+  force?: boolean;
+}): Promise<SyncAllResult> {
+  if (globalThis.__pocketMoneySyncPromise) {
+    return globalThis.__pocketMoneySyncPromise;
+  }
+  const p = runSyncAllConnections(options).finally(() => {
+    globalThis.__pocketMoneySyncPromise = undefined;
+  });
+  globalThis.__pocketMoneySyncPromise = p;
+  return p;
+}
+
+export async function syncPlaidByItemId(itemId: string): Promise<boolean> {
+  if (!itemId) return false;
+  const stored = await getConnectionsWithSecrets();
+  const plaidConns = stored.filter((c) => c.provider === "plaid");
+  let target = plaidConns.find((c) => String(c.credentials.itemId ?? "") === itemId);
+
+  if (!target) {
+    const { baseUrl, clientId, secret } = getPlaidBase();
+    for (const c of plaidConns) {
+      const token = c.credentials.accessToken ? String(c.credentials.accessToken) : "";
+      if (!token) continue;
+      try {
+        const res = await fetch(`${baseUrl}/item/get`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ client_id: clientId, secret, access_token: token }),
+        });
+        if (!res.ok) continue;
+        const json = (await res.json()) as { item?: { item_id?: string } };
+        if (json.item?.item_id === itemId) {
+          target = c;
+          await updateConnectionCredentials(
+            c.id,
+            { ...c.credentials, itemId },
+            c.lastSyncedAt ?? new Date().toISOString()
+          );
+          break;
+        }
+      } catch {
+        // Ignore transient lookup error
+      }
+    }
+  }
+
+  if (!target) return false;
+  await syncPlaidConnection(target.id);
+  return true;
 }

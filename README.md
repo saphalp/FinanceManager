@@ -77,6 +77,10 @@ PLAID_REDIRECT_URI=http://localhost:3000/connect
 GEMINI_API_KEY=your-gemini-api-key
 # Optional model override (defaults to gemini-2.5-flash)
 GEMINI_MODEL=gemini-2.5-flash
+
+# Optional — Scheduled Vercel Cron & Plaid real-time webhooks for automatic sync
+CRON_SECRET=choose-a-random-secret
+PLAID_WEBHOOK_URL=https://your-app.vercel.app/api/connections/plaid/webhook
 ```
 
 #### Notes on environment variables
@@ -102,6 +106,13 @@ Open [http://localhost:3000](http://localhost:3000). If `APP_PASSCODE` is set, y
    ```
 4. In the [Plaid Dashboard](https://dashboard.plaid.com), go to **Build → API → Allowed redirect URIs** (or **Team Settings → API**), add the exact same `https://<your-app>.vercel.app/connect` URL, and save.
 5. Redeploy so Vercel picks up the updated environment variables.
+
+## Automatic Transaction Syncing
+
+Connected Plaid and SimpleFIN institutions stay up-to-date automatically in three ways:
+1. **Auto-sync on app open & focus:** Opening the app (or returning to the tab) automatically calls `POST /api/connections/sync` in the background if any connection hasn't synced in the last 30 minutes, and refreshes while the tab stays open. You can also click the sync status pill in the top bar anytime.
+2. **Scheduled Cron (`vercel.json`):** `vercel.json` configures a daily cron job calling `GET /api/connections/sync`. Add `CRON_SECRET` in Vercel Environment Variables if `APP_PASSCODE` is enabled.
+3. **Plaid Webhooks (Real-time):** Set `PLAID_WEBHOOK_URL=https://<your-app>.vercel.app/api/connections/plaid/webhook` before linking new accounts (or configure the webhook on existing items) so Plaid pushes new transaction updates immediately.
 
 ## Scripts
 

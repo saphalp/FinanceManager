@@ -1,4 +1,5 @@
 import type { Transaction } from "./types.ts";
+import { EXCLUDED_RECURRING_CATEGORIES as IGNORED_RECURRING_CATEGORIES } from "./categories.ts";
 import { normalizeMerchantKey } from "./spending-engine.ts";
 
 export type RecurringCadence = "weekly" | "monthly" | "annual";
@@ -105,14 +106,6 @@ const KNOWN_RECURRING_KEYWORDS = [
   "hoa",
 ];
 
-const IGNORED_RECURRING_CATEGORIES = new Set([
-  "Debt Payment",
-  "Credit Card Payment",
-  "Auto Loan",
-  "Transfer",
-  "Income",
-]);
-
 const OVERLAP_GROUPS: Array<{ label: string; keywords: string[] }> = [
   {
     label: "video streaming",
@@ -132,6 +125,13 @@ function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
+function isoDateLocal(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 function daysBetween(aIso: string, bIso: string): number {
   const a = new Date(`${aIso}T00:00:00`).getTime();
   const b = new Date(`${bIso}T00:00:00`).getTime();
@@ -141,7 +141,7 @@ function daysBetween(aIso: string, bIso: string): number {
 function addDaysIso(iso: string, days: number): string {
   const d = new Date(`${iso}T00:00:00`);
   d.setDate(d.getDate() + days);
-  return d.toISOString().slice(0, 10);
+  return isoDateLocal(d);
 }
 
 function median(nums: number[]): number {
@@ -155,7 +155,7 @@ export function detectRecurringCharges(
   transactions: Transaction[],
   referenceDate: Date = new Date()
 ): RecurringSummary {
-  const refIso = referenceDate.toISOString().slice(0, 10);
+  const refIso = isoDateLocal(referenceDate);
   const byMerchant = new Map<string, Transaction[]>();
 
   for (const tx of transactions) {

@@ -1,4 +1,5 @@
 import type { FinanceState } from "./types.ts";
+import { isPaymentCategory } from "./categories.ts";
 import { computeFinancialSummary } from "./finance-engine.ts";
 import { computeUpcomingBills, getRecurringIncomeKeys, isDirectDepositTransaction } from "./dashboard-engine.ts";
 import { detectRecurringCharges } from "./recurring-engine.ts";
@@ -77,7 +78,7 @@ export function computeThirtyDayBillsTimeline(
   // 2. Detected recurring expenses
   const recurring = detectRecurringCharges(state.transactions, ref);
   for (const r of recurring.items) {
-    if (r.category === "Debt Payment" || r.category === "Auto Loan") continue;
+    if (isPaymentCategory(r.category) || r.category === "Income") continue;
     let candidate = r.nextExpectedDate;
     const stepDays = r.cadence === "weekly" ? 7 : r.cadence === "annual" ? 365 : 30;
     // Advance stale dates forward by cadence until >= refIso (up to 6 steps)

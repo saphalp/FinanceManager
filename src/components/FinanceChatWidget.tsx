@@ -22,7 +22,7 @@ const QUICK_QUESTIONS = [
 ];
 
 export function FinanceChatWidget() {
-  const { state, timeRange, dateBounds } = useFinance();
+  const { state, timeRange, dateBounds, todayIso, refDate } = useFinance();
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
@@ -59,6 +59,7 @@ export function FinanceChatWidget() {
           question: text,
           history: priorHistory,
           timeRange,
+          todayIso,
         }),
       });
 
@@ -88,7 +89,7 @@ export function FinanceChatWidget() {
         },
       ]);
     } catch {
-      const fallback = answerFinanceQuestion(text, state, dateBounds);
+      const fallback = answerFinanceQuestion(text, state, dateBounds, refDate);
       nextIdRef.current += 1;
       setMessages((prev) => [
         ...prev,

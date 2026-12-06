@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/connections/sync",
+      "schedule": "0 11 * * *"
+    }
+  ]
+}

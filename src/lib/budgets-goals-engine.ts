@@ -1,4 +1,5 @@
-import type { BudgetItem, SavingsGoal, Transaction } from "./types.ts";
+import type { BudgetItem, SavingsGoal, SpendCategory, Transaction } from "./types.ts";
+import { isPaymentCategory } from "./categories.ts";
 import { getEffectiveSplits } from "./spending-engine.ts";
 
 export type BudgetStatus = "neutral" | "warning" | "over";
@@ -18,6 +19,8 @@ export interface BudgetProgressItem {
   aheadOfPace: boolean;
   paceLabel: string;
   isEssential: boolean;
+  spendCategory: SpendCategory;
+  dueDay: number | null;
 }
 
 export interface BudgetSummaryResult {
@@ -67,11 +70,37 @@ export function computeBudgetProgress(
 
   const curSpentByCat = new Map<string, number>();
   const prevSpentByCat = new Map<string, number>();
+  const curPaidByCat = new Map<string, number>();
+  const prevPaidByCat = new Map<string, number>();
+  const seenCardPayKeys: Array<{ date: string; amount: number; hasCardId: boolean }> = [];
 
   for (const tx of transactions) {
-    if (tx.type !== "expense") continue;
     const ym = tx.date.slice(0, 7);
     if (ym !== curPrefix && ym !== prevPrefix) continue;
+
+    if (tx.type === "payment" || isPaymentCategory(tx.category)) {
+      const cat = tx.category;
+      if (cat === "Credit Card Payment") {
+        const hasCardId = tx.cardId != null;
+        const txMs = new Date(`${tx.date}T12:00:00`).getTime();
+        const isPairDup = seenCardPayKeys.some((prev) => {
+          if (prev.hasCardId === hasCardId) return false;
+          if (Math.abs(prev.amount - tx.amount) > 0.02) return false;
+          const prevMs = new Date(`${prev.date}T12:00:00`).getTime();
+          return Math.abs(prevMs - txMs) <= 4 * 24 * 3600 * 1000;
+        });
+        if (isPairDup) continue;
+        seenCardPayKeys.push({ date: tx.date, amount: tx.amount, hasCardId });
+      }
+      if (ym === curPrefix) {
+        curPaidByCat.set(cat, (curPaidByCat.get(cat) ?? 0) + tx.amount);
+      } else {
+        prevPaidByCat.set(cat, (prevPaidByCat.get(cat) ?? 0) + tx.amount);
+      }
+      continue;
+    }
+
+    if (tx.type !== "expense") continue;
 
     for (const split of getEffectiveSplits(tx)) {
       if (ym === curPrefix) {
@@ -85,10 +114,15 @@ export function computeBudgetProgress(
   const items: BudgetProgressItem[] = budgets.map((b) => {
     const baseLimit = round2(b.monthlyLimit);
     const rolloverEnabled = Boolean(b.rollover);
-    const prevSpent = round2(prevSpentByCat.get(b.category) ?? 0);
+    const usePaid = isPaymentCategory(b.category);
+    const prevSpent = round2(
+      (usePaid ? prevPaidByCat.get(b.category) : prevSpentByCat.get(b.category)) ?? 0
+    );
     const rolloverAmount = rolloverEnabled ? round2(Math.max(0, baseLimit - prevSpent)) : 0;
     const effectiveLimit = round2(baseLimit + rolloverAmount);
-    const spentThisMonth = round2(curSpentByCat.get(b.category) ?? 0);
+    const spentThisMonth = round2(
+      (usePaid ? curPaidByCat.get(b.category) : curSpentByCat.get(b.category)) ?? 0
+    );
     const remaining = round2(effectiveLimit - spentThisMonth);
     const usedPct = effectiveLimit > 0 ? round2((spentThisMonth / effectiveLimit) * 100) : 0;
 
@@ -116,6 +150,8 @@ export function computeBudgetProgress(
       aheadOfPace,
       paceLabel,
       isEssential: b.isEssential,
+      spendCategory: b.spendCategory,
+      dueDay: b.dueDay ?? null,
     };
   });
 

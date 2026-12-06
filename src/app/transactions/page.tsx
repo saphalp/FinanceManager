@@ -23,7 +23,6 @@ import {
   computeTopMerchants,
   extractRulePattern,
   filterTransactions,
-  getEffectiveSplits,
 } from"@/lib/spending-engine";
 import { detectRecurringCharges } from"@/lib/recurring-engine";
 import { fmtCurrency, fmtCurrencyExact, transactionsToCsv } from"@/lib/format";
@@ -34,22 +33,6 @@ import {
   predictCategoryFromModel,
   trainCategoryClassifier,
 } from "@/lib/category-model";
-
-const STANDARD_CATEGORIES = [
-"Rent & Housing",
-"Groceries & Household",
-"Dining & Coffee",
-"Gas & Auto Insurance",
-"Utilities, Phone & Internet",
-"Streaming & Subscriptions",
-"Shopping & Personal",
-"Health & Gym",
-"Travel",
-"Fees & Interest",
-"Income",
-"Debt Payment",
-"Uncategorized",
-];
 
 function TransactionsContent() {
   const searchParams = useSearchParams();
@@ -69,9 +52,12 @@ function TransactionsContent() {
     loading,
     saving,
     dateBounds,
+    todayIso,
+    refDate,
     recategorizeTransaction,
     splitTransaction,
     deleteCategoryRule,
+    dismissAlert,
   } = useFinance();
 
   const [merchantQuery, setMerchantQuery] = useState(initialMerchant);
@@ -102,14 +88,17 @@ function TransactionsContent() {
   const [pageSize, setPageSize] = useState(25);
 
   const allCategories = useMemo(() => {
-    const set = new Set<string>(STANDARD_CATEGORIES);
-    if (state) {
-      for (const b of state.budgets) set.add(b.category);
-      for (const t of state.transactions) {
-        for (const s of getEffectiveSplits(t)) set.add(s.category);
+    if (!state) return [];
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const b of state.budgets) {
+      const cat = b.category.trim();
+      if (cat && !seen.has(cat)) {
+        seen.add(cat);
+        list.push(cat);
       }
     }
-    return Array.from(set).sort();
+    return list;
   }, [state]);
 
   const allAccounts = useMemo(() => {
@@ -123,8 +112,8 @@ function TransactionsContent() {
 
   const breakdown = useMemo(() => {
     if (!state) return { totalSpent: 0, items: [] };
-    return computeSpendingBreakdown(state.transactions, dateBounds);
-  }, [state, dateBounds]);
+    return computeSpendingBreakdown(state.transactions, dateBounds, allCategories);
+  }, [state, dateBounds, allCategories]);
 
   const topMerchants = useMemo(() => {
     if (!state) return [];
@@ -133,13 +122,21 @@ function TransactionsContent() {
 
   const comparisons = useMemo(() => {
     if (!state) return [];
-    return computeCategoryComparisons(state.transactions);
-  }, [state]);
+    return computeCategoryComparisons(state.transactions, refDate, {
+      includePayments: true,
+      allowedCategories: allCategories,
+    });
+  }, [state, refDate, allCategories]);
 
   const recurring = useMemo(() => {
     if (!state) return { totalMonthly: 0, totalAnnual: 0, items: [], flags: [] };
-    return detectRecurringCharges(state.transactions);
-  }, [state]);
+    const raw = detectRecurringCharges(state.transactions, refDate);
+    const dismissed = new Set(state.dismissedAlertIds ?? []);
+    return {
+      ...raw,
+      flags: raw.flags.filter((f) => !dismissed.has(f.id)),
+    };
+  }, [state, refDate]);
 
   const classifier = useMemo(() => {
     if (!state) return null;
@@ -235,8 +232,8 @@ function TransactionsContent() {
         })
       : null;
 
-    const isUncat = tx.category === "Uncategorized" || tx.category === "Other" || !tx.category;
-    if (pred && pred.hasMerchantMatch && pred.confidence >= 0.35) {
+    const isUncat = !allCategories.includes(tx.category);
+    if (pred && pred.hasMerchantMatch && pred.confidence >= 0.35 && allCategories.includes(pred.category)) {
       setModelSuggestion({
         category: pred.category,
         confidence: pred.confidence,
@@ -245,7 +242,7 @@ function TransactionsContent() {
       setSelectedCategory(isUncat ? pred.category : tx.category);
     } else {
       setModelSuggestion(null);
-      setSelectedCategory(tx.category || "Uncategorized");
+      setSelectedCategory(allCategories.includes(tx.category) ? tx.category : (allCategories[0] ?? ""));
     }
   };
 
@@ -266,9 +263,14 @@ function TransactionsContent() {
     } else {
       const half = Math.round((tx.amount / 2) * 100) / 100;
       const rest = Math.round((tx.amount - half) * 100) / 100;
+      const firstCat = allCategories.includes(tx.category)
+        ? tx.category
+        : (allCategories[0] ?? "");
+      const secondCat =
+        allCategories.find((c) => c !== firstCat) ?? firstCat;
       setSplitRows([
-        { category: tx.category || "Shopping & Personal", amount: half },
-        { category:"Groceries & Household", amount: rest },
+        { category: firstCat, amount: half },
+        { category: secondCat, amount: rest },
       ]);
     }
   };
@@ -292,7 +294,7 @@ function TransactionsContent() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `transactions-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `transactions-${todayIso}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -460,21 +462,34 @@ function TransactionsContent() {
             {recurring.flags.length > 0 && (
               <div className="mt-4 space-y-2 border-t border-[#eeebe4] pt-4">
                 {recurring.flags.map((flag) => (
-                  <button
+                  <div
                     key={flag.id}
-                    type="button"
-                    onClick={() => {
-                      setMerchantQuery(flag.merchantKey);
-                      setViewMode("ledger");
-                    }}
-                    className="flex w-full items-start gap-2.5 rounded-lg border border-red-200 bg-red-50/70 p-3 text-left text-xs hover:bg-red-50"
+                    className="flex w-full items-start justify-between gap-2.5 rounded-lg border border-red-200 bg-red-50/70 p-3 text-left text-xs"
                   >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
-                    <div>
-                      <p className="font-semibold text-red-900">{flag.title}</p>
-                      <p className="text-red-700">{flag.detail}</p>
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMerchantQuery(flag.merchantKey);
+                        setViewMode("ledger");
+                      }}
+                      className="flex min-w-0 flex-1 items-start gap-2.5 text-left hover:opacity-80"
+                    >
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-700" />
+                      <div className="min-w-0">
+                        <p className="font-semibold text-red-900">{flag.title}</p>
+                        <p className="text-red-700">{flag.detail}</p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => dismissAlert(flag.id)}
+                      className="shrink-0 rounded p-1 text-red-500 hover:bg-red-100 hover:text-red-800"
+                      title="Delete alert"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
                 ))}
               </div>
             )}
@@ -673,7 +688,14 @@ function TransactionsContent() {
                         className="cursor-pointer hover:bg-[#f7f6f2]"
                       >
                         <td className="py-2 font-medium text-[#171614]">
-                          {c.category}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span>{c.category}</span>
+                            {c.isPayment && (
+                              <span className="rounded border border-[#14533c]/30 bg-[#eef5f1] px-1.5 py-0.5 text-[10px] font-medium text-[#14533c]">
+                                Payment
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="py-2 text-right font-mono font-semibold tabular-nums">
                           {fmtCurrency(c.currentMonth)}
@@ -1147,7 +1169,7 @@ function TransactionsContent() {
                 onClick={() =>
                   setSplitRows([
                     ...splitRows,
-                    { category:"Shopping & Personal", amount: Math.max(0, splitRemaining) },
+                    { category: allCategories[0] ?? "", amount: Math.max(0, splitRemaining) },
                   ])
                 }
                 className="inline-flex items-center gap-1 text-xs font-medium text-[#14533c] hover:text-[#114431]"

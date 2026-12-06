@@ -1,4 +1,5 @@
 import type { FinanceState, Transaction } from "./types.ts";
+import { isPaymentCategory, normalizeLegacyCategory } from "./categories.ts";
 import {
   computeSpendingBreakdown,
   getEffectiveSplits,
@@ -17,6 +18,10 @@ export interface ThisMonthSummary {
   lastDirectDepositAmount: number | null;
   estimatedPaycheckNetMonthly: number;
   moneyOut: number;
+  expenseOut: number;
+  cardPaymentsPaid: number;
+  iouPaymentsPaid: number;
+  nonCardDebtPaymentsPaid: number;
   net: number;
   totalMinimumDebtPayments: number;
   remainingDebtMinimums: number;
@@ -169,6 +174,57 @@ export function getRecurringIncomeKeys(transactions: Transaction[]): Set<string>
   return recurringKeys;
 }
 
+function isCreditCardPaymentTx(
+  tx: Transaction,
+  state: FinanceState,
+  cardPayEvents: Array<{ date: string; amount: number }>
+): boolean {
+  const catLower = tx.category.trim().toLowerCase();
+  if (catLower === "credit card payment") return true;
+  if (catLower === "iou payment" || catLower === "auto loan") return false;
+  if (tx.type !== "payment") return false;
+  const cardIds = new Set(state.creditCards.map((c) => c.id));
+  const cardNames = new Set(state.creditCards.map((c) => c.name.trim().toLowerCase()));
+  if (
+    (tx.cardId != null && cardIds.has(tx.cardId)) ||
+    cardNames.has(tx.accountName.trim().toLowerCase())
+  ) {
+    return true;
+  }
+  const m = `${tx.merchant} ${tx.notes}`.toLowerCase();
+  if (
+    m.includes("credit crd") ||
+    m.includes("credit card") ||
+    m.includes("card payment") ||
+    m.includes("card autopay") ||
+    m.includes("thank you") ||
+    Array.from(cardNames).some((cn) => cn.length >= 4 && m.includes(cn))
+  ) {
+    return true;
+  }
+
+  // Matches a credit-card-side payment leg within +/- 4 days and $0.01
+  const txMs = new Date(`${tx.date}T12:00:00`).getTime();
+  if (
+    cardPayEvents.some((ev) => {
+      if (Math.abs(ev.amount - tx.amount) > 0.02) return false;
+      const evMs = new Date(`${ev.date}T12:00:00`).getTime();
+      return Math.abs(evMs - txMs) <= 4 * 24 * 3600 * 1000;
+    })
+  ) {
+    return true;
+  }
+
+  const isExplicitNonCard =
+    /\bauto\b/.test(m) ||
+    m.includes("car loan") ||
+    m.includes("personal") ||
+    (state.autoLoan.lender && m.includes(state.autoLoan.lender.toLowerCase()));
+  if (isExplicitNonCard) return false;
+
+  return false;
+}
+
 export function computeThisMonthSummary(
   state: FinanceState,
   bounds?: DateRangeBounds,
@@ -180,11 +236,25 @@ export function computeThisMonthSummary(
 
   const recurringIncomeKeys = getRecurringIncomeKeys(state.transactions);
 
+  const cardIds = new Set(state.creditCards.map((c) => c.id));
+  const cardNames = new Set(state.creditCards.map((c) => c.name.trim().toLowerCase()));
+  const cardPayEvents = state.transactions
+    .filter(
+      (t) =>
+        t.type === "payment" &&
+        ((t.cardId != null && cardIds.has(t.cardId)) ||
+          cardNames.has(t.accountName.trim().toLowerCase()))
+    )
+    .map((t) => ({ date: t.date, amount: t.amount }));
+
   let moneyIn = 0;
   let directDepositTotal = 0;
   let directDepositCount = 0;
   let expenseOut = 0;
-  let debtPaymentsPaid = 0;
+  let cardPaymentsPaid = 0;
+  let iouPaymentsPaid = 0;
+  let nonCardDebtPaymentsPaid = 0;
+  const seenCardPayKeys: Array<{ date: string; amount: number; fromCard: boolean }> = [];
 
   let lastDirectDepositDate: string | null = null;
   let lastDirectDepositAmount: number | null = null;
@@ -203,11 +273,45 @@ export function computeThisMonthSummary(
         directDepositTotal += tx.amount;
         directDepositCount++;
       }
-    } else if (tx.type === "expense") expenseOut += tx.amount;
-    else if (tx.type === "payment") debtPaymentsPaid += tx.amount;
+    } else if (
+      tx.type === "payment" ||
+      tx.category === "Credit Card Payment" ||
+      tx.category === "IOU Payment"
+    ) {
+      if (isCreditCardPaymentTx(tx, state, cardPayEvents)) {
+        const onCard =
+          (tx.cardId != null && cardIds.has(tx.cardId)) ||
+          cardNames.has(tx.accountName.trim().toLowerCase());
+        // Deduplicate paired checking outflow + card payoff credit for the same card payment
+        const txMs = new Date(`${tx.date}T12:00:00`).getTime();
+        const isPairDup = seenCardPayKeys.some((prev) => {
+          if (prev.fromCard === onCard) return false;
+          if (Math.abs(prev.amount - tx.amount) > 0.02) return false;
+          const prevMs = new Date(`${prev.date}T12:00:00`).getTime();
+          return Math.abs(prevMs - txMs) <= 4 * 24 * 3600 * 1000;
+        });
+        if (!isPairDup) {
+          cardPaymentsPaid += tx.amount;
+          seenCardPayKeys.push({ date: tx.date, amount: tx.amount, fromCard: onCard });
+        }
+      } else {
+        nonCardDebtPaymentsPaid += tx.amount;
+        if (normalizeLegacyCategory(tx.category, { merchant: tx.merchant, txType: "payment" }) === "IOU Payment") {
+          iouPaymentsPaid += tx.amount;
+        }
+      }
+    } else if (tx.type === "expense") {
+      expenseOut += tx.amount;
+    }
   }
 
-  const moneyOut = round2(expenseOut + debtPaymentsPaid);
+  expenseOut = round2(expenseOut);
+  cardPaymentsPaid = round2(cardPaymentsPaid);
+  iouPaymentsPaid = round2(iouPaymentsPaid);
+  nonCardDebtPaymentsPaid = round2(nonCardDebtPaymentsPaid);
+  const debtPaymentsPaid = round2(cardPaymentsPaid + nonCardDebtPaymentsPaid);
+  // Card balance payoffs settle previously/currently recorded card expenses, so exclude them from Money Out
+  const moneyOut = round2(expenseOut + nonCardDebtPaymentsPaid);
   moneyIn = round2(moneyIn);
   directDepositTotal = round2(directDepositTotal);
   const net = round2(moneyIn - moneyOut);
@@ -229,9 +333,10 @@ export function computeThisMonthSummary(
     spentByCategory.set(item.category, item.amount);
   }
 
-  const totalBudgets = round2(state.budgets.reduce((s, b) => s + b.monthlyLimit, 0));
+  const spendingBudgets = state.budgets.filter((b) => !isPaymentCategory(b.category));
+  const totalBudgets = round2(spendingBudgets.reduce((s, b) => s + b.monthlyLimit, 0));
   const remainingBudgets = round2(
-    state.budgets.reduce((s, b) => {
+    spendingBudgets.reduce((s, b) => {
       const spent = spentByCategory.get(b.category) ?? 0;
       return s + Math.max(0, b.monthlyLimit - spent);
     }, 0)
@@ -252,6 +357,10 @@ export function computeThisMonthSummary(
     lastDirectDepositAmount,
     estimatedPaycheckNetMonthly: round2(state.paycheck.netMonthly),
     moneyOut,
+    expenseOut,
+    cardPaymentsPaid,
+    iouPaymentsPaid,
+    nonCardDebtPaymentsPaid,
     net,
     totalMinimumDebtPayments,
     remainingDebtMinimums,
@@ -384,7 +493,8 @@ export function computeNeedsAttention(
     }
   }
 
-  return items;
+  const dismissed = new Set(state.dismissedAlertIds ?? []);
+  return items.filter((item) => !dismissed.has(item.id));
 }
 
 export function computeMonthlyCashFlowSeries(
@@ -400,8 +510,20 @@ export function computeMonthlyCashFlowSeries(
   const dailyNet = new Map<number, number>();
   const dailyEvents = new Map<number, string[]>();
 
+  const cardIds = new Set(state.creditCards.map((c) => c.id));
+  const cardNames = new Set(state.creditCards.map((c) => c.name.trim().toLowerCase()));
+  const cardPayEvents = state.transactions
+    .filter(
+      (t) =>
+        t.type === "payment" &&
+        ((t.cardId != null && cardIds.has(t.cardId)) ||
+          cardNames.has(t.accountName.trim().toLowerCase()))
+    )
+    .map((t) => ({ date: t.date, amount: t.amount }));
+
   for (const tx of state.transactions) {
     if (!tx.date.startsWith(monthPrefix)) continue;
+    if (isCreditCardPaymentTx(tx, state, cardPayEvents)) continue;
     const day = Number.parseInt(tx.date.slice(8, 10), 10);
     if (Number.isNaN(day) || day < 1 || day > daysInMonth) continue;
     const signed = tx.type === "income" ? tx.amount : -tx.amount;

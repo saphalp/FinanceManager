@@ -10,15 +10,15 @@ import { fmtCurrency, fmtCurrencyExact } from"@/lib/format";
 import { SavingsGoal } from"@/lib/types";
 
 export default function GoalsPage() {
-  const { state, loading, saving, saveGoal, contributeToGoal, deleteGoal } = useFinance();
+  const { state, loading, saving, refDate, saveGoal, contributeToGoal, deleteGoal } = useFinance();
 
   const [editingGoal, setEditingGoal] = useState<Partial<SavingsGoal> | null>(null);
   const [contribTarget, setContribTarget] = useState<{ id: number; name: string } | null>(null);
   const [contribAmt, setContribAmt] = useState("250");
 
   const goalItems = useMemo(
-    () => (state ? computeGoalProgress(state.goals) : []),
-    [state]
+    () => (state ? computeGoalProgress(state.goals, refDate) : []),
+    [state, refDate]
   );
   const finSummary = useMemo(
     () => (state ? computeFinancialSummary(state) : null),

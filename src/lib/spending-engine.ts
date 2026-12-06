@@ -4,6 +4,11 @@ import type {
   Transaction,
   TransactionSplit,
 } from "./types.ts";
+import {
+  inferCategoryFromMerchant,
+  isPaymentCategory,
+  normalizeLegacyCategory,
+} from "./categories.ts";
 
 export interface DateRangeBounds {
   startDate: string;
@@ -41,6 +46,7 @@ export interface MerchantSpendItem {
 
 export interface CategoryComparisonItem {
   category: string;
+  isPayment?: boolean;
   currentMonth: number;
   lastMonth: number;
   threeMonthAvg: number;
@@ -156,73 +162,7 @@ export function applyCategoryRules(
 }
 
 export function guessKeywordCategory(merchant: string): string {
-  const m = merchant.toLowerCase();
-  if (
-    m.includes("grocery") ||
-    m.includes("walmart") ||
-    m.includes("rouses") ||
-    m.includes("whole foods") ||
-    m.includes("trader joe") ||
-    m.includes("kroger") ||
-    m.includes("aldi") ||
-    m.includes("heb")
-  ) {
-    return "Groceries & Household";
-  }
-  if (
-    m.includes("shell") ||
-    m.includes("exxon") ||
-    m.includes("chevron") ||
-    m.includes("fuel") ||
-    m.includes("raceway") ||
-    m.includes("circle k") ||
-    m.includes("uber") ||
-    m.includes("lyft")
-  ) {
-    return "Gas & Auto Insurance";
-  }
-  if (
-    m.includes("coffee") ||
-    m.includes("starbucks") ||
-    m.includes("restaurant") ||
-    m.includes("cafe") ||
-    m.includes("bistro") ||
-    m.includes("chipotle") ||
-    m.includes("chick-fil-a") ||
-    m.includes("doordash") ||
-    m.includes("grubhub")
-  ) {
-    return "Dining & Coffee";
-  }
-  if (
-    m.includes("netflix") ||
-    m.includes("spotify") ||
-    m.includes("hulu") ||
-    m.includes("apple.com/bill") ||
-    m.includes("youtube")
-  ) {
-    return "Streaming & Subscriptions";
-  }
-  if (
-    m.includes("entergy") ||
-    m.includes("at&t") ||
-    m.includes("verizon") ||
-    m.includes("cox") ||
-    m.includes("water") ||
-    m.includes("electric")
-  ) {
-    return "Utilities, Phone & Internet";
-  }
-  if (m.includes("amazon") || m.includes("target") || m.includes("best buy")) {
-    return "Shopping & Personal";
-  }
-  if (m.includes("pharmacy") || m.includes("cvs") || m.includes("walgreens") || m.includes("gym")) {
-    return "Health & Gym";
-  }
-  if (m.includes("apartments") || m.includes("rent") || m.includes("mortgage")) {
-    return "Rent & Housing";
-  }
-  return "Uncategorized";
+  return inferCategoryFromMerchant(merchant);
 }
 
 export function getEffectiveSplits(tx: Transaction): TransactionSplit[] {
@@ -287,7 +227,8 @@ export function filterTransactions(
 
 export function computeSpendingBreakdown(
   transactions: Transaction[],
-  bounds: DateRangeBounds
+  bounds: DateRangeBounds,
+  allowedCategories?: string[]
 ): { totalSpent: number; items: CategorySpendItem[] } {
   const expenses = filterTransactions(transactions, {
     startDate: bounds.startDate,
@@ -295,13 +236,20 @@ export function computeSpendingBreakdown(
     type: "expense",
   });
 
+  const allowedMap = allowedCategories
+    ? new Map<string, string>(allowedCategories.map((c) => [c.trim().toLowerCase(), c]))
+    : null;
   const totals = new Map<string, { amount: number; txCount: number }>();
   let totalSpent = 0;
 
   for (const tx of expenses) {
     for (const split of getEffectiveSplits(tx)) {
-      const prev = totals.get(split.category) ?? { amount: 0, txCount: 0 };
-      totals.set(split.category, {
+      const catKey = allowedMap
+        ? allowedMap.get(split.category.trim().toLowerCase())
+        : split.category;
+      if (!catKey) continue;
+      const prev = totals.get(catKey) ?? { amount: 0, txCount: 0 };
+      totals.set(catKey, {
         amount: prev.amount + split.amount,
         txCount: prev.txCount + 1,
       });
@@ -378,7 +326,8 @@ export function computeTopMerchants(
 
 export function computeCategoryComparisons(
   transactions: Transaction[],
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  options?: { includePayments?: boolean; allowedCategories?: string[] }
 ): CategoryComparisonItem[] {
   const curMonthPrefix = `${referenceDate.getFullYear()}-${String(
     referenceDate.getMonth() + 1
@@ -392,23 +341,77 @@ export function computeCategoryComparisons(
     );
   }
   const lastMonthPrefix = prevMonthPrefixes[0];
+  const includePayments = Boolean(options?.includePayments);
+  const allowedCategories = options?.allowedCategories;
+  const allowedMap = allowedCategories
+    ? new Map<string, string>(allowedCategories.map((c) => [c.trim().toLowerCase(), c]))
+    : null;
 
   const byCat = new Map<string, { cur: number; m1: number; m2: number; m3: number }>();
+  if (allowedCategories) {
+    for (const c of allowedCategories) {
+      if (!byCat.has(c)) byCat.set(c, { cur: 0, m1: 0, m2: 0, m3: 0 });
+    }
+  }
+  const seenCardPayKeys: Array<{ date: string; amount: number; hasCardId: boolean }> = [];
 
   for (const tx of transactions) {
-    if (tx.type !== "expense") continue;
     const ym = tx.date.slice(0, 7);
     const isCur = ym === curMonthPrefix;
     const prevIdx = prevMonthPrefixes.indexOf(ym);
     if (!isCur && prevIdx === -1) continue;
 
+    const isPaymentTx = tx.type === "payment" || isPaymentCategory(tx.category);
+    if (isPaymentTx) {
+      if (!includePayments) continue;
+      const rawOrNorm = allowedMap
+        ? tx.category
+        : normalizeLegacyCategory(tx.category, {
+            merchant: tx.merchant,
+            isCardAccount: tx.cardId != null,
+            txType: "payment",
+          });
+      const cat = allowedMap ? allowedMap.get(rawOrNorm.trim().toLowerCase()) : rawOrNorm;
+      if (!cat) continue;
+      if (cat.toLowerCase().includes("credit card")) {
+        const hasCardId = tx.cardId != null;
+        const txMs = new Date(`${tx.date}T12:00:00`).getTime();
+        const isPairDup = seenCardPayKeys.some((prev) => {
+          if (prev.hasCardId === hasCardId) return false;
+          if (Math.abs(prev.amount - tx.amount) > 0.02) return false;
+          const prevMs = new Date(`${prev.date}T12:00:00`).getTime();
+          return Math.abs(prevMs - txMs) <= 4 * 24 * 3600 * 1000;
+        });
+        if (isPairDup) continue;
+        seenCardPayKeys.push({ date: tx.date, amount: tx.amount, hasCardId });
+      }
+      const row = byCat.get(cat) ?? { cur: 0, m1: 0, m2: 0, m3: 0 };
+      if (isCur) row.cur += tx.amount;
+      else if (ym === lastMonthPrefix) row.m1 += tx.amount;
+      else if (prevIdx === 1) row.m2 += tx.amount;
+      else if (prevIdx === 2) row.m3 += tx.amount;
+      byCat.set(cat, row);
+      continue;
+    }
+
+    if (tx.type !== "expense") continue;
+
     for (const split of getEffectiveSplits(tx)) {
-      const row = byCat.get(split.category) ?? { cur: 0, m1: 0, m2: 0, m3: 0 };
+      const rawOrNorm = allowedMap
+        ? split.category
+        : normalizeLegacyCategory(split.category, {
+            merchant: tx.merchant,
+            isCardAccount: tx.cardId != null,
+            txType: "expense",
+          });
+      const cat = allowedMap ? allowedMap.get(rawOrNorm.trim().toLowerCase()) : rawOrNorm;
+      if (!cat) continue;
+      const row = byCat.get(cat) ?? { cur: 0, m1: 0, m2: 0, m3: 0 };
       if (isCur) row.cur += split.amount;
       else if (ym === lastMonthPrefix) row.m1 += split.amount;
       else if (prevIdx === 1) row.m2 += split.amount;
       else if (prevIdx === 2) row.m3 += split.amount;
-      byCat.set(split.category, row);
+      byCat.set(cat, row);
     }
   }
 
@@ -428,6 +431,7 @@ export function computeCategoryComparisons(
 
       return {
         category,
+        isPayment: isPaymentCategory(category),
         currentMonth,
         lastMonth,
         threeMonthAvg,

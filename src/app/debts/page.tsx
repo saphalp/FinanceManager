@@ -1,27 +1,36 @@
 "use client";
 
 import React, { Suspense, useMemo, useState } from "react";
+import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
+  AlertTriangle,
+  ArrowRight,
   Calendar,
   Car,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   History,
   Pencil,
   Percent,
   Plus,
+  SlidersHorizontal,
   Trash2,
   Users,
 } from "lucide-react";
 import { useFinance } from "@/components/FinanceProvider";
 import {
-  computeCardOptimizer,
+  computeBudgetCategoryCardOptimizer,
   computeFinancialSummary,
+  computeRecordedDebtPayments,
   DebtStrategy,
   simulateDebtPayoff,
 } from "@/lib/finance-engine";
+import { computeOptimalCardPaymentPlan } from "@/lib/card-payment-planner";
 import { computeUpcomingBills } from "@/lib/dashboard-engine";
 import { fmtCurrency, fmtCurrencyExact } from "@/lib/format";
+import { SPEND_CATEGORY_LABELS } from "@/lib/categories";
 import { DebtPaydownChart } from "@/components/Charts";
 import { CardRewards, CreditCard, PersonalDebt } from "@/lib/types";
 
@@ -37,11 +46,18 @@ const DEFAULT_REWARDS: CardRewards = {
 
 function DebtsContent() {
   const searchParams = useSearchParams();
-  const initialView = searchParams.get("view") === "optimizer" ? "optimizer" : "payoff";
+  const qpView = searchParams.get("view");
+  const initialView: "accounts" | "calendar" | "optimizer" =
+    qpView === "optimizer"
+      ? "optimizer"
+      : qpView === "calendar"
+      ? "calendar"
+      : "accounts";
 
   const {
     state,
     loading,
+    refDate: refDateObj,
     patchFinance,
     saveCard,
     deleteCard,
@@ -51,9 +67,11 @@ function DebtsContent() {
     saving,
   } = useFinance();
 
-  const [viewMode, setViewMode] = useState<"payoff" | "optimizer">(initialView);
+  const [viewMode, setViewMode] = useState<"accounts" | "calendar" | "optimizer">(initialView);
   const [strategy, setStrategy] = useState<DebtStrategy>("avalanche");
-  const [extraBudget, setExtraBudget] = useState<number | null>(null);
+  const [customCardTotalBudget, setCustomCardTotalBudget] = useState<number | null>(null);
+  const [calYM, setCalYM] = useState<{ year: number; month: number } | null>(null);
+  const [selectedCalDay, setSelectedCalDay] = useState<number | null>(null);
   const [iouTab, setIouTab] = useState<"owed_by_me" | "owed_to_me">("owed_by_me");
 
   const [editingCard, setEditingCard] = useState<Partial<CreditCard> | null>(null);
@@ -79,12 +97,49 @@ function DebtsContent() {
   const [payAmount, setPayAmount] = useState("");
   const [payNote, setPayNote] = useState("");
 
+  const activeCalYear = calYM?.year ?? refDateObj.getFullYear();
+  const activeCalMonth = calYM?.month ?? refDateObj.getMonth();
+
   const summary = useMemo(() => (state ? computeFinancialSummary(state) : null), [state]);
   const optimizer = useMemo(
-    () => (state ? computeCardOptimizer(state.creditCards, state.budgets, state.transactions) : null),
+    () =>
+      state
+        ? computeBudgetCategoryCardOptimizer(state.creditCards, state.budgets, state.transactions)
+        : null,
     [state]
   );
-  const activeExtra = extraBudget ?? state?.taxSettings.monthlyExtraDebtBudget ?? 1400;
+  const recordedPayments = useMemo(
+    () => (state ? computeRecordedDebtPayments(state) : []),
+    [state]
+  );
+  const totalCardMinimums = useMemo(() => {
+    if (!state) return 0;
+    return Math.round(
+      state.creditCards.reduce(
+        (s, c) => s + (c.balance > 0 ? Math.min(c.balance, Math.max(0, c.minPayment)) : 0),
+        0
+      ) * 100
+    ) / 100;
+  }, [state]);
+
+  const activeCardTotalBudget =
+    customCardTotalBudget ??
+    Math.round((totalCardMinimums + (state?.taxSettings.monthlyExtraDebtBudget ?? 1400)) * 100) /
+      100;
+  const activeExtra = Math.max(0, Math.round((activeCardTotalBudget - totalCardMinimums) * 100) / 100);
+
+  const cardPlan = useMemo(() => {
+    if (!state) return null;
+    const cardStrategy = strategy === "personal_first" ? "avalanche" : strategy;
+    return computeOptimalCardPaymentPlan(
+      state,
+      activeCardTotalBudget,
+      cardStrategy,
+      activeCalYear,
+      activeCalMonth,
+      refDateObj
+    );
+  }, [state, activeCardTotalBudget, strategy, activeCalYear, activeCalMonth, refDateObj]);
 
   const avalancheSim = useMemo(() => {
     if (!state) return null;
@@ -125,11 +180,20 @@ function DebtsContent() {
   }, [state, strategy, activeExtra, avalancheSim, snowballSim]);
 
   const upcomingBills = useMemo(
-    () => (state ? computeUpcomingBills(state, 31) : []),
-    [state]
+    () => (state ? computeUpcomingBills(state, 31, refDateObj) : []),
+    [state, refDateObj]
   );
 
-  if (loading || !state || !summary || !optimizer || !avalancheSim || !snowballSim || !activeSim) {
+  if (
+    loading ||
+    !state ||
+    !summary ||
+    !optimizer ||
+    !avalancheSim ||
+    !snowballSim ||
+    !activeSim ||
+    !cardPlan
+  ) {
     return (
       <div className="space-y-4">
         <div className="h-28 animate-pulse rounded-xl border border-[#e4e1da] bg-white" />
@@ -144,23 +208,26 @@ function DebtsContent() {
   );
 
   const allocByKey = new Map(activeSim.thisMonthAllocations.map((a) => [a.key, a]));
+  const cardPlanById = new Map(cardPlan.cardPayments.map((p) => [p.cardId, p]));
 
-  const dueByDay = new Map<number, Array<{ name: string; amount: number; kind: string }>>();
-  for (const c of state.creditCards) {
-    if (c.balance <= 0) continue;
-    const list = dueByDay.get(c.dueDay) ?? [];
-    list.push({ name: c.name, amount: Math.min(c.balance, c.minPayment), kind: "Card" });
-    dueByDay.set(c.dueDay, list);
-  }
-  if (state.autoLoan.currentBalance > 0) {
-    const list = dueByDay.get(state.autoLoan.dueDay) ?? [];
-    list.push({
-      name: state.autoLoan.vehicleName,
-      amount: Math.min(state.autoLoan.currentBalance, state.autoLoan.monthlyPayment),
-      kind: "Auto",
-    });
-    dueByDay.set(state.autoLoan.dueDay, list);
-  }
+  const firstWeekday = new Date(activeCalYear, activeCalMonth, 1).getDay(); // 0=Sun..6=Sat
+  const activeDayNumber =
+    selectedCalDay && selectedCalDay <= cardPlan.daysInMonth
+      ? selectedCalDay
+      : Math.min(refDateObj.getDate(), cardPlan.daysInMonth);
+  const selectedDayData =
+    cardPlan.calendarDays.find((d) => d.day === activeDayNumber) ?? cardPlan.calendarDays[0];
+
+  const shiftCalendarMonth = (delta: number) => {
+    const d = new Date(activeCalYear, activeCalMonth + delta, 1);
+    setCalYM({ year: d.getFullYear(), month: d.getMonth() });
+    setSelectedCalDay(1);
+  };
+
+  const sliderMaxBudget = Math.max(
+    4000,
+    Math.ceil(Math.max(summary.totalCardsDebt, totalCardMinimums + 3000) / 100) * 100
+  );
 
   const filteredIous = state.personalDebts.filter(
     (p) => (p.direction ?? "owed_by_me") === iouTab
@@ -248,12 +315,22 @@ function DebtsContent() {
             <div className="inline-flex rounded-lg border border-[#e4e1da] bg-[#faf9f6] p-0.5 text-xs">
               <button
                 type="button"
-                onClick={() => setViewMode("payoff")}
+                onClick={() => setViewMode("accounts")}
                 className={`rounded-md px-2.5 py-1.5 font-medium ${
-                  viewMode === "payoff" ? "bg-[#14533c] text-white" : "text-[#5b5853]"
+                  viewMode === "accounts" ? "bg-[#14533c] text-white" : "text-[#5b5853]"
                 }`}
               >
-                Payoff &amp; Accounts
+                Accounts &amp; Debts
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("calendar")}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 font-medium ${
+                  viewMode === "calendar" ? "bg-[#14533c] text-white" : "text-[#5b5853]"
+                }`}
+              >
+                <Calendar className="h-3 w-3" />
+                Calendar &amp; Simulator
               </button>
               <button
                 type="button"
@@ -266,158 +343,583 @@ function DebtsContent() {
                 Cashback Optimizer
               </button>
             </div>
-
-            <button
-              onClick={() =>
-                setEditingCard({
-                  name: "",
-                  issuer: "",
-                  last4: "",
-                  balance: 0,
-                  creditLimit: 5000,
-                  apr: 21.99,
-                  minPayment: 50,
-                  dueDay: 15,
-                  statementDay: 20,
-                  color: "#14533c",
-                  rewards: { ...DEFAULT_REWARDS },
-                  notes: "",
-                })
-              }
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-[#e4e1da] bg-white px-3 py-1.5 text-xs font-medium text-[#171614] hover:bg-[#faf9f6]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add Card
-            </button>
-
-            <button
-              onClick={() =>
-                setEditingPerson({
-                  personName: "",
-                  balance: 0,
-                  originalAmount: 0,
-                  dueNote: "Flexible / 0% APR",
-                  priority: state.personalDebts.length + 1,
-                  direction: iouTab,
-                  notes: "",
-                })
-              }
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#14533c] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#114431]"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add IOU
-            </button>
           </div>
         </div>
+      </div>
 
-        {viewMode === "payoff" && (
-          <div className="mt-5 grid grid-cols-1 gap-4 border-t border-[#eeebe4] pt-5 lg:grid-cols-12">
-            <div className="space-y-3 lg:col-span-4">
-              <div className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] p-3.5">
-                <div className="flex items-center justify-between text-xs font-medium">
-                  <span>What if I add extra / month</span>
-                  <span className="font-mono text-sm font-bold text-[#171614] tabular-nums">
-                    +{fmtCurrency(activeExtra)}/mo
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={3200}
-                  step={50}
-                  value={activeExtra}
-                  onChange={(e) => setExtraBudget(Number(e.target.value))}
-                  className="mt-2.5 w-full accent-[#14533c]"
-                />
-                <div className="mt-1 flex justify-between text-[11px] text-[#6d6a64] tabular-nums">
-                  <span>$0 extra</span>
-                  <span>Total pay: {fmtCurrency(activeSim.totalMonthlyDebtPayment)}/mo</span>
-                </div>
+      {viewMode === "calendar" ? (
+        <div className="space-y-6">
+          {/* Customizer + Debt Payoff Simulator */}
+          <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-base font-semibold text-[#171614]">
+                  <SlidersHorizontal className="h-4 w-4 text-[#14533c]" />
+                  Credit Card Budget &amp; Payoff Simulator
+                </h2>
+                <p className="mt-0.5 text-xs text-[#6d6a64]">
+                  Set how much you want to put toward all credit cards this month to compute optimal pay dates and payoff speed.
+                </p>
               </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => setStrategy("avalanche")}
-                  className={`rounded-lg border p-3 text-left transition-colors ${
-                    strategy === "avalanche"
-                      ? "border-[#14533c] bg-[#f2f6f4]"
-                      : "border-[#e4e1da] hover:bg-[#faf9f6]"
-                  }`}
-                >
-                  <p className="text-[11px] font-semibold uppercase text-[#6d6a64]">Avalanche</p>
-                  <p className="mt-1 font-mono text-base font-bold tabular-nums">
-                    {avalancheSim.debtFreeDateLabel}
-                  </p>
-                  <p className="text-[11px] text-[#6d6a64] tabular-nums">
-                    {avalancheSim.monthsToDebtFree} mo • {fmtCurrency(avalancheSim.totalInterestPaid)} int
-                  </p>
-                  <p className="mt-1 font-mono text-[11px] font-medium text-emerald-600">
-                    Saves {fmtCurrency(avalancheSim.interestSaved)}
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setStrategy("snowball")}
-                  className={`rounded-lg border p-3 text-left transition-colors ${
-                    strategy === "snowball"
-                      ? "border-[#14533c] bg-[#f2f6f4]"
-                      : "border-[#e4e1da] hover:bg-[#faf9f6]"
-                  }`}
-                >
-                  <p className="text-[11px] font-semibold uppercase text-[#6d6a64]">Snowball</p>
-                  <p className="mt-1 font-mono text-base font-bold tabular-nums">
-                    {snowballSim.debtFreeDateLabel}
-                  </p>
-                  <p className="text-[11px] text-[#6d6a64] tabular-nums">
-                    {snowballSim.monthsToDebtFree} mo • {fmtCurrency(snowballSim.totalInterestPaid)} int
-                  </p>
-                  <p className="mt-1 font-mono text-[11px] font-medium text-emerald-600">
-                    Saves {fmtCurrency(snowballSim.interestSaved)}
-                  </p>
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#6d6a64]">
-                <span>
-                  {interestAdvantage > 10
-                    ? `Avalanche saves ${fmtCurrency(interestAdvantage)} more.`
-                    : "Avalanche & Snowball cost nearly the same."}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setStrategy("utilization")}
-                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                      strategy === "utilization"
-                        ? "bg-[#14533c] text-white"
-                        : "border border-[#e4e1da] text-[#5b5853]"
-                    }`}
-                  >
-                    &lt;30% Util
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setStrategy("personal_first")}
-                    className={`rounded px-2 py-0.5 text-[11px] font-medium ${
-                      strategy === "personal_first"
-                        ? "bg-[#14533c] text-white"
-                        : "border border-[#e4e1da] text-[#5b5853]"
-                    }`}
-                  >
-                    People First
-                  </button>
-                </div>
-              </div>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() =>
+                  patchFinance({
+                    taxSettings: { monthlyExtraDebtBudget: Math.round(activeExtra) },
+                  })
+                }
+                className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-3 py-1.5 text-xs font-medium text-[#171614] hover:bg-[#efede7] disabled:opacity-50"
+              >
+                Save as Default Budget
+              </button>
             </div>
 
-            <div className="lg:col-span-8">
-              <DebtPaydownChart data={activeSim.trajectory} />
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div className="space-y-3 lg:col-span-4">
+                <div className="rounded-xl border border-[#e4e1da] bg-[#faf9f6] p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[#171614]">
+                      Total Credit Card Pay / Mo
+                    </span>
+                    <div className="flex items-center gap-1 rounded-lg border border-[#e4e1da] bg-white px-2 py-1">
+                      <span className="font-mono text-xs text-[#8f8c85]">$</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step={10}
+                        value={Math.round(activeCardTotalBudget)}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          setCustomCardTotalBudget(Number.isFinite(v) ? Math.max(0, v) : 0);
+                        }}
+                        className="w-20 bg-transparent text-right font-mono text-sm font-bold text-[#171614] tabular-nums focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={sliderMaxBudget}
+                    step={25}
+                    value={Math.min(sliderMaxBudget, activeCardTotalBudget)}
+                    onChange={(e) => setCustomCardTotalBudget(Number(e.target.value))}
+                    className="mt-3 w-full accent-[#14533c]"
+                  />
+                  <div className="mt-1.5 flex justify-between text-[11px] text-[#6d6a64] tabular-nums">
+                    <span>Min required: {fmtCurrency(totalCardMinimums)}</span>
+                    <span className="font-mono font-medium text-[#14533c]">
+                      +{fmtCurrency(activeExtra)} extra
+                    </span>
+                  </div>
+                  {cardPlan.budgetShortfall > 0 && (
+                    <p className="mt-2 rounded bg-red-50 px-2 py-1 text-[11px] text-red-700">
+                      {fmtCurrency(cardPlan.budgetShortfall)} below required card minimums.
+                    </p>
+                  )}
+                  {cardPlan.unallocatedExtra > 0 && (
+                    <p className="mt-2 rounded bg-emerald-50 px-2 py-1 text-[11px] text-emerald-700">
+                      Clears all card balances with {fmtCurrency(cardPlan.unallocatedExtra)} left over.
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setStrategy("avalanche")}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      strategy === "avalanche"
+                        ? "border-[#14533c] bg-[#f2f6f4]"
+                        : "border-[#e4e1da] hover:bg-[#faf9f6]"
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold uppercase text-[#6d6a64]">Avalanche</p>
+                    <p className="mt-1 font-mono text-base font-bold tabular-nums">
+                      {avalancheSim.debtFreeDateLabel}
+                    </p>
+                    <p className="text-[11px] text-[#6d6a64] tabular-nums">
+                      {avalancheSim.monthsToDebtFree} mo • {fmtCurrency(avalancheSim.totalInterestPaid)} int
+                    </p>
+                    <p className="mt-1 font-mono text-[11px] font-medium text-emerald-600">
+                      Saves {fmtCurrency(avalancheSim.interestSaved)}
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setStrategy("snowball")}
+                    className={`rounded-lg border p-3 text-left transition-colors ${
+                      strategy === "snowball"
+                        ? "border-[#14533c] bg-[#f2f6f4]"
+                        : "border-[#e4e1da] hover:bg-[#faf9f6]"
+                    }`}
+                  >
+                    <p className="text-[11px] font-semibold uppercase text-[#6d6a64]">Snowball</p>
+                    <p className="mt-1 font-mono text-base font-bold tabular-nums">
+                      {snowballSim.debtFreeDateLabel}
+                    </p>
+                    <p className="text-[11px] text-[#6d6a64] tabular-nums">
+                      {snowballSim.monthsToDebtFree} mo • {fmtCurrency(snowballSim.totalInterestPaid)} int
+                    </p>
+                    <p className="mt-1 font-mono text-[11px] font-medium text-emerald-600">
+                      Saves {fmtCurrency(snowballSim.interestSaved)}
+                    </p>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#6d6a64]">
+                  <span>
+                    {interestAdvantage > 10
+                      ? `Avalanche saves ${fmtCurrency(interestAdvantage)} more.`
+                      : "Avalanche & Snowball cost nearly the same."}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setStrategy("utilization")}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                        strategy === "utilization"
+                          ? "bg-[#14533c] text-white"
+                          : "border border-[#e4e1da] text-[#5b5853]"
+                      }`}
+                    >
+                      &lt;30% Util
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStrategy("personal_first")}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                        strategy === "personal_first"
+                          ? "bg-[#14533c] text-white"
+                          : "border border-[#e4e1da] text-[#5b5853]"
+                      }`}
+                    >
+                      People First
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="lg:col-span-8">
+                <DebtPaydownChart data={activeSim.trajectory} />
+              </div>
             </div>
           </div>
-        )}
-      </div>
+
+          {/* Optimal Payment Schedule Recommendations */}
+          <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-[#171614]">
+                  Optimal Card Payment Plan — {cardPlan.monthLabel}
+                </h2>
+                <p className="mt-0.5 text-xs text-[#6d6a64]">
+                  Targets highest-impact cards under{" "}
+                  <strong className="capitalize">
+                    {cardPlan.strategyUsed === "utilization"
+                      ? "<30% Utilization"
+                      : cardPlan.strategyUsed}
+                  </strong>{" "}
+                  while avoiding cash dips around {cardPlan.scheduledExpenses.length} scheduled monthly bill(s) and projecting paycheck inflows.
+                </p>
+              </div>
+              <div className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-3 py-1.5 text-right font-mono text-xs tabular-nums">
+                <span className="text-[#6d6a64]">Lowest projected cash: </span>
+                <strong
+                  className={
+                    cardPlan.minProjectedCash < 0 ? "text-red-600" : "text-[#14533c]"
+                  }
+                >
+                  {fmtCurrency(cardPlan.minProjectedCash)}
+                </strong>
+              </div>
+            </div>
+
+            {cardPlan.budgetsTotalCount > 0 && cardPlan.budgetsWithDueDateCount === 0 && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-xs text-amber-900">
+                <span className="flex items-center gap-2">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  No budget categories have manual due dates set yet (only auto-detected recurring bills and auto loan are scheduled).
+                </span>
+                <Link
+                  href="/budgets"
+                  className="inline-flex items-center gap-1 font-semibold text-[#14533c] hover:underline"
+                >
+                  Set due dates in Budgets <ArrowRight className="h-3 w-3" />
+                </Link>
+              </div>
+            )}
+
+            {cardPlan.cardPayments.length === 0 ? (
+              <p className="mt-4 text-xs text-[#6d6a64]">
+                No active credit card balances to schedule this month.
+              </p>
+            ) : (
+              <div className="mt-4 overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-[#e4e1da] text-[#6d6a64]">
+                    <tr>
+                      <th className="pb-2 font-medium">Card</th>
+                      <th className="pb-2 text-right font-medium">Due Date</th>
+                      <th className="pb-2 text-right font-medium">Optimal Pay Date</th>
+                      <th className="pb-2 text-right font-medium">Pay Amount</th>
+                      <th className="pb-2 pl-4 font-medium">Timing &amp; Cash Rationale</th>
+                      <th className="pb-2 text-right font-medium" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#eeebe4]">
+                    {cardPlan.cardPayments.map((p) => (
+                      <tr key={p.cardId} className="hover:bg-[#faf9f6]">
+                        <td className="py-2.5 pr-2">
+                          <div className="font-medium text-[#171614]">
+                            {p.cardName}{" "}
+                            <span className="font-mono text-[11px] text-[#8f8c85]">
+                              ••{p.last4}
+                            </span>
+                          </div>
+                          <div className="font-mono text-[11px] text-[#6d6a64] tabular-nums">
+                            {fmtCurrency(p.balance)} bal · {p.apr.toFixed(1)}% APR ·{" "}
+                            {p.utilizationPct.toFixed(0)}% util
+                          </div>
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums text-[#6d6a64]">
+                          Day {p.dueDay}
+                        </td>
+                        <td className="py-2.5 text-right">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCalDay(p.recommendedPayDay)}
+                            className="inline-flex items-center gap-1 rounded-md bg-[#eef5f1] px-2 py-0.5 font-mono text-xs font-semibold text-[#14533c] hover:bg-[#dfece5]"
+                          >
+                            Day {p.recommendedPayDay}
+                          </button>
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          <div className="font-bold text-[#14533c]">
+                            {fmtCurrencyExact(p.recommendedAmount)}
+                          </div>
+                          <div className="text-[10px] text-[#8f8c85]">
+                            Min {fmtCurrency(p.minPayment)}
+                            {p.extraAmount > 0 ? ` + ${fmtCurrency(p.extraAmount)}` : ""}
+                          </div>
+                        </td>
+                        <td className="py-2.5 pl-4 text-[#5b5853]">{p.reason}</td>
+                        <td className="py-2.5 pl-2 text-right">
+                          {p.recommendedAmount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPayTarget({
+                                  type: "card",
+                                  id: p.cardId,
+                                  name: p.cardName,
+                                  balance: p.balance,
+                                });
+                                setPayAmount(String(p.recommendedAmount));
+                              }}
+                              className="rounded border border-[#e4e1da] px-2.5 py-1 text-[11px] font-medium hover:bg-white"
+                            >
+                              Log Pay
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Monthly Calendar + Day Detail */}
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
+            <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-8">
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => shiftCalendarMonth(-1)}
+                    className="rounded-lg border border-[#e4e1da] p-1.5 text-[#5b5853] hover:bg-[#faf9f6]"
+                    aria-label="Previous month"
+                  >
+                    <ChevronLeft className="h-4 w-4" />
+                  </button>
+                  <h2 className="min-w-[150px] text-center font-serif text-lg text-[#171614]">
+                    {cardPlan.monthLabel}
+                  </h2>
+                  <button
+                    type="button"
+                    onClick={() => shiftCalendarMonth(1)}
+                    className="rounded-lg border border-[#e4e1da] p-1.5 text-[#5b5853] hover:bg-[#faf9f6]"
+                    aria-label="Next month"
+                  >
+                    <ChevronRight className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-[#6d6a64]">
+                  <span className="flex items-center gap-1.5">
+                    <span className="inline-block h-2.5 w-2.5 rounded-sm bg-[#14533c]" />
+                    Optimal Pay
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="inline-block h-2.5 w-2.5 rounded-sm border border-[#b8473c]/50 bg-[#fdf2f0]" />
+                    Card Due
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="inline-block h-2.5 w-2.5 rounded-sm bg-[#ebe7df]" />
+                    Monthly Expense
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="inline-block h-2.5 w-2.5 rounded-sm bg-emerald-100" />
+                    Income
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-[#8f8c85]">
+                {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((dow) => (
+                  <div key={dow} className="pb-1">
+                    {dow}
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-7 gap-1.5">
+                {Array.from({ length: firstWeekday }, (_, i) => (
+                  <div key={`pad-${i}`} className="min-h-[90px] rounded-lg bg-[#faf9f6]/50" />
+                ))}
+                {cardPlan.calendarDays.map((cell) => {
+                  const isToday =
+                    activeCalYear === refDateObj.getFullYear() &&
+                    activeCalMonth === refDateObj.getMonth() &&
+                    cell.day === refDateObj.getDate();
+                  const isSelected = cell.day === activeDayNumber;
+                  return (
+                    <button
+                      key={cell.day}
+                      type="button"
+                      onClick={() => setSelectedCalDay(cell.day)}
+                      className={`flex min-h-[90px] flex-col rounded-lg border p-1.5 text-left transition ${
+                        isSelected
+                          ? "border-[#14533c] bg-[#f4f8f6] ring-1 ring-[#14533c]"
+                          : "border-[#e4e1da] bg-white hover:bg-[#faf9f6]"
+                      }`}
+                    >
+                      <div className="flex w-full items-center justify-between">
+                        <span
+                          className={`inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] tabular-nums ${
+                            isToday
+                              ? "bg-[#14533c] font-bold text-white"
+                              : "font-medium text-[#171614]"
+                          }`}
+                        >
+                          {cell.day}
+                        </span>
+                        {(cell.cardDues.length > 0 ||
+                          cell.recommendedPays.length > 0 ||
+                          cell.expenses.length > 0 ||
+                          cell.incomes.length > 0) && (
+                          <span
+                            className={`font-mono text-[9px] tabular-nums ${
+                              cell.projectedCash < 0 ? "text-red-600" : "text-[#8f8c85]"
+                            }`}
+                          >
+                            {fmtCurrency(cell.projectedCash)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-1 w-full space-y-1">
+                        {cell.recommendedPays.map((p) => (
+                          <div
+                            key={`pay-${p.cardId}`}
+                            className="truncate rounded bg-[#14533c] px-1 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums"
+                            title={`Pay ${p.cardName}: ${fmtCurrencyExact(p.recommendedAmount)}`}
+                          >
+                            Pay {fmtCurrency(p.recommendedAmount)} · {p.cardName}
+                          </div>
+                        ))}
+                        {cell.cardDues.map((d) => (
+                          <div
+                            key={`due-${d.cardId}`}
+                            className="truncate rounded border border-[#b8473c]/40 bg-[#fdf2f0] px-1 py-0.5 text-[10px] font-medium text-[#9e3328]"
+                            title={`${d.cardName} Due (Min ${fmtCurrency(d.minPayment)})`}
+                          >
+                            Due: {d.cardName}
+                          </div>
+                        ))}
+                        {cell.expenses.map((ex) => (
+                          <div
+                            key={ex.id}
+                            className="truncate rounded bg-[#efede7] px-1 py-0.5 text-[10px] text-[#4a4843]"
+                            title={`${ex.name}: ${fmtCurrency(ex.amount)}`}
+                          >
+                            {ex.name} {fmtCurrency(ex.amount)}
+                          </div>
+                        ))}
+                        {cell.incomes.map((inc) => (
+                          <div
+                            key={inc.id}
+                            className="truncate rounded bg-emerald-50 px-1 py-0.5 font-mono text-[10px] font-medium text-emerald-700 tabular-nums"
+                            title={`${inc.name}: +${fmtCurrency(inc.amount)}`}
+                          >
+                            +{fmtCurrency(inc.amount)}
+                          </div>
+                        ))}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Selected Day Inspector */}
+            <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-4">
+              <div className="flex items-center justify-between border-b border-[#eeebe4] pb-3">
+                <div>
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-[#8f8c85]">
+                    Selected Date
+                  </p>
+                  <h3 className="font-serif text-lg text-[#171614]">
+                    {selectedDayData?.dateIso}
+                  </h3>
+                </div>
+                {selectedDayData && (
+                  <div className="text-right font-mono tabular-nums">
+                    <p className="text-[10px] uppercase text-[#8f8c85]">Proj. Liquid Cash</p>
+                    <p
+                      className={`text-sm font-bold ${
+                        selectedDayData.projectedCash < 0
+                          ? "text-red-600"
+                          : "text-[#14533c]"
+                      }`}
+                    >
+                      {fmtCurrencyExact(selectedDayData.projectedCash)}
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {selectedDayData && (
+                <div className="mt-4 space-y-3 text-xs">
+                  {selectedDayData.recommendedPays.length === 0 &&
+                  selectedDayData.cardDues.length === 0 &&
+                  selectedDayData.expenses.length === 0 &&
+                  selectedDayData.incomes.length === 0 ? (
+                    <p className="rounded-lg border border-dashed border-[#e4e1da] p-4 text-center text-[#6d6a64]">
+                      No bills, deposits, or card payments scheduled on Day {selectedDayData.day}.
+                    </p>
+                  ) : (
+                    <>
+                      {selectedDayData.recommendedPays.map((p) => (
+                        <div
+                          key={`sel-pay-${p.cardId}`}
+                          className="rounded-lg border border-[#14533c]/30 bg-[#eef5f1] p-3"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-[#14533c]">
+                              Pay {p.cardName}
+                            </span>
+                            <span className="font-mono font-bold text-[#14533c] tabular-nums">
+                              {fmtCurrencyExact(p.recommendedAmount)}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[11px] text-[#355346]">{p.reason}</p>
+                        </div>
+                      ))}
+
+                      {selectedDayData.cardDues.map((d) => (
+                        <div
+                          key={`sel-due-${d.cardId}`}
+                          className="flex items-center justify-between rounded-lg border border-[#b8473c]/30 bg-[#fdf2f0] p-3"
+                        >
+                          <div>
+                            <p className="font-semibold text-[#9e3328]">{d.cardName} Due Date</p>
+                            <p className="text-[11px] text-[#7a3730]">
+                              Min due: {fmtCurrencyExact(d.minPayment)}
+                            </p>
+                          </div>
+                          <span className="font-mono text-xs font-semibold text-[#9e3328] tabular-nums">
+                            {fmtCurrency(d.balance)} bal
+                          </span>
+                        </div>
+                      ))}
+
+                      {selectedDayData.expenses.map((ex) => (
+                        <div
+                          key={`sel-exp-${ex.id}`}
+                          className="flex items-center justify-between rounded-lg border border-[#e4e1da] bg-[#faf9f6] p-3"
+                        >
+                          <div>
+                            <p className="font-medium text-[#171614]">{ex.name}</p>
+                            <p className="text-[11px] capitalize text-[#6d6a64]">
+                              {ex.source === "budget"
+                                ? "Manual Budget Due Date"
+                                : ex.source === "auto"
+                                ? "Auto Loan Due Date"
+                                : "Recurring Expense"}
+                            </p>
+                          </div>
+                          <span className="font-mono font-semibold text-[#171614] tabular-nums">
+                            -{fmtCurrencyExact(ex.amount)}
+                          </span>
+                        </div>
+                      ))}
+
+                      {selectedDayData.incomes.map((inc) => (
+                        <div
+                          key={`sel-inc-${inc.id}`}
+                          className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 p-3"
+                        >
+                          <div>
+                            <p className="font-medium text-emerald-900">{inc.name}</p>
+                            <p className="text-[11px] text-emerald-700">Projected Inflow</p>
+                          </div>
+                          <span className="font-mono font-semibold text-emerald-700 tabular-nums">
+                            +{fmtCurrencyExact(inc.amount)}
+                          </span>
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-5 border-t border-[#eeebe4] pt-4">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[#171614]">Other Monthly Expense Dates</span>
+                  <Link href="/budgets" className="text-[11px] font-medium text-[#14533c] hover:underline">
+                    Edit in Budgets →
+                  </Link>
+                </div>
+                {cardPlan.scheduledExpenses.length === 0 ? (
+                  <p className="mt-2 text-xs text-[#6d6a64]">
+                    None detected yet. Assign due dates in Budgets to factor Rent or Utilities here.
+                  </p>
+                ) : (
+                  <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto pr-1 text-xs">
+                    {cardPlan.scheduledExpenses.map((ex) => (
+                      <div
+                        key={ex.id}
+                        className="flex items-center justify-between rounded px-2 py-1 hover:bg-[#faf9f6]"
+                      >
+                        <span className="truncate text-[#5b5853]">
+                          <strong className="font-mono text-[#171614]">Day {ex.day}</strong> · {ex.name}
+                        </span>
+                        <span className="shrink-0 font-mono text-[#171614] tabular-nums">
+                          {fmtCurrency(ex.amount)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {viewMode === "optimizer" ? (
         <div className="rounded-xl border border-[#e4e1da] bg-white p-6">
@@ -428,12 +930,7 @@ function DebtsContent() {
                 Card Cashback Optimizer — Which Card to Use for What
               </h2>
               <p className="mt-0.5 text-xs text-[#6d6a64]">
-                Calculated from your cards&apos; category multipliers and{" "}
-                {optimizer.spendSourceUsed === "actual"
-                  ? "your actual monthly spending."
-                  : optimizer.spendSourceUsed === "mixed"
-                  ? "your actual spending with budget fallbacks."
-                  : "your monthly spending budget."}
+                Comparing cards across your budget categories using actual monthly spend with budget fallbacks.
                 {optimizer.allCardsFlatRewards &&
                   " All cards currently share flat rates — edit any card to set category multipliers."}
               </p>
@@ -451,54 +948,80 @@ function DebtsContent() {
             </div>
           </div>
 
-          <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {optimizer.recommendations.map((rec) => (
-              <div
-                key={rec.category}
-                className="rounded-xl border border-[#e4e1da] bg-[#faf9f6] p-4"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6d6a64]">
-                    {rec.label}
-                  </span>
-                  <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-xs font-bold text-emerald-800 tabular-nums">
-                    {rec.rewardRatePct}% back
-                  </span>
-                </div>
+          {optimizer.items.length === 0 ? (
+            <p className="mt-5 rounded-xl border border-dashed border-[#e4e1da] p-6 text-center text-xs text-[#6d6a64]">
+              No categories defined on the Budgets page yet. Add categories in Budgets to compare cards here.
+            </p>
+          ) : (
+            <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              {optimizer.items.map((rec) => (
+                <div
+                  key={rec.budgetCategory}
+                  className="rounded-xl border border-[#e4e1da] bg-[#faf9f6] p-4"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#6d6a64]">
+                      {rec.budgetCategory}
+                    </span>
+                    {rec.isRewardable ? (
+                      <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-xs font-bold text-emerald-800 tabular-nums">
+                        {rec.rewardRatePct}% back
+                      </span>
+                    ) : (
+                      <span className="shrink-0 rounded-full bg-[#eeebe4] px-2 py-0.5 text-[10px] font-medium text-[#5b5853]">
+                        Bank / Non-card
+                      </span>
+                    )}
+                  </div>
 
-                <div className="mt-2 flex items-center justify-between gap-2">
-                  <p className="truncate text-sm font-bold text-[#171614]">
-                    {rec.bestCard ? rec.bestCard.name : "No card"}
-                  </p>
-                  {rec.bestCard && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingCard(rec.bestCard)}
-                      className="shrink-0 rounded p-1 text-[#8f8c85] hover:bg-white hover:text-[#171614]"
-                      title="Edit card multipliers"
-                    >
-                      <Pencil className="h-3 w-3" />
-                    </button>
+                  {rec.isRewardable ? (
+                    <>
+                      <div className="mt-2 flex items-center justify-between gap-2">
+                        <p className="truncate text-sm font-bold text-[#171614]">
+                          {rec.bestCard ? rec.bestCard.name : "No card"}
+                        </p>
+                        {rec.bestCard && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingCard(rec.bestCard)}
+                            className="shrink-0 rounded p-1 text-[#8f8c85] hover:bg-white hover:text-[#171614]"
+                            title="Edit card multipliers"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="mt-2 flex items-center justify-between font-mono text-xs text-[#6d6a64] tabular-nums">
+                        <span>Spend: {fmtCurrency(rec.monthlySpend)}/mo</span>
+                        <span className="font-semibold text-emerald-700">
+                          +{fmtCurrencyExact(rec.monthlyCashback)}/mo
+                        </span>
+                      </div>
+
+                      {rec.runnerUpCard && (
+                        <p className="mt-2 border-t border-[#e4e1da] pt-2 text-[11px] text-[#8f8c85]">
+                          Backup: {rec.runnerUpCard.name} ({rec.runnerUpRatePct}%)
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p className="mt-2 text-sm font-semibold text-[#4a4843]">
+                        Pay directly from checking
+                      </p>
+                      <div className="mt-2 flex items-center justify-between font-mono text-xs text-[#6d6a64] tabular-nums">
+                        <span>Monthly: {fmtCurrency(rec.monthlySpend)}/mo</span>
+                        <span className="text-[#8f8c85]">No card rewards</span>
+                      </div>
+                    </>
                   )}
                 </div>
-
-                <div className="mt-2 flex items-center justify-between font-mono text-xs text-[#6d6a64] tabular-nums">
-                  <span>Spend: {fmtCurrency(rec.monthlySpend)}/mo</span>
-                  <span className="font-semibold text-emerald-700">
-                    +{fmtCurrencyExact(rec.monthlyCashback)}/mo
-                  </span>
-                </div>
-
-                {rec.runnerUpCard && (
-                  <p className="mt-2 border-t border-[#e4e1da] pt-2 text-[11px] text-[#8f8c85]">
-                    Backup: {rec.runnerUpCard.name} ({rec.runnerUpRatePct}%)
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
-      ) : (
+      ) : viewMode === "accounts" ? (
         <>
           {/* Unified Credit Cards, Auto Loan & Monthly Payment Allocation Table */}
           <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
@@ -652,6 +1175,11 @@ function DebtsContent() {
                         </td>
                         <td className="py-2.5 text-right font-mono font-bold text-[#14533c] tabular-nums">
                           {alloc ? fmtCurrency(alloc.recommendedPayment) : fmtCurrency(c.minPayment)}
+                          {cardPlanById.get(c.id)?.recommendedPayDay ? (
+                            <span className="ml-1 font-normal text-[10px] text-[#6d6a64]">
+                              (Day {cardPlanById.get(c.id)!.recommendedPayDay})
+                            </span>
+                          ) : null}
                         </td>
                         <td className="py-2.5 text-right font-mono tabular-nums">Day {c.dueDay}</td>
                         <td className="py-2.5 text-right font-mono tabular-nums">
@@ -750,63 +1278,50 @@ function DebtsContent() {
             </div>
           </div>
 
-          {/* Due-Date Calendar & Personal IOUs */}
+          {/* Upcoming Bills Summary & Personal IOUs */}
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
-            {/* Due-Date Calendar & Reminders */}
             <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-5">
               <div className="flex items-center justify-between">
                 <h2 className="flex items-center gap-2 text-sm font-semibold text-[#171614]">
                   <Calendar className="h-4 w-4 text-[#6d6a64]" />
-                  Due Dates &amp; Reminders
+                  Upcoming Debt Reminders
                 </h2>
-                <span className="text-xs text-[#8f8c85]">Next 30 days</span>
+                <button
+                  type="button"
+                  onClick={() => setViewMode("calendar")}
+                  className="text-xs font-medium text-[#14533c] hover:underline"
+                >
+                  Open Calendar &amp; Simulator →
+                </button>
               </div>
 
               <div className="mt-3 space-y-2">
-                {upcomingBills.slice(0, 5).map((b) => (
-                  <div
-                    key={b.id}
-                    className="flex items-center justify-between rounded-lg border border-[#eeebe4] bg-[#faf9f6] px-3 py-2 text-xs"
-                  >
-                    <div>
-                      <span className="font-medium text-[#171614]">{b.name}</span>
-                      <span
-                        className={`ml-2 text-[11px] ${
-                          b.daysUntilDue <= 7 ? "font-semibold text-red-600" : "text-[#6d6a64]"
-                        }`}
-                      >
-                        {b.daysUntilDue === 0 ? "Due today" : `in ${b.daysUntilDue}d`} ({b.dueDate})
+                {upcomingBills.length === 0 ? (
+                  <p className="rounded-lg border border-dashed border-[#e4e1da] p-4 text-center text-xs text-[#6d6a64]">
+                    No upcoming minimum bills in the next 30 days.
+                  </p>
+                ) : (
+                  upcomingBills.slice(0, 6).map((b) => (
+                    <div
+                      key={b.id}
+                      className="flex items-center justify-between rounded-lg border border-[#eeebe4] bg-[#faf9f6] px-3 py-2 text-xs"
+                    >
+                      <div>
+                        <span className="font-medium text-[#171614]">{b.name}</span>
+                        <span
+                          className={`ml-2 text-[11px] ${
+                            b.daysUntilDue <= 7 ? "font-semibold text-red-600" : "text-[#6d6a64]"
+                          }`}
+                        >
+                          {b.daysUntilDue === 0 ? "Due today" : `in ${b.daysUntilDue}d`} ({b.dueDate})
+                        </span>
+                      </div>
+                      <span className="font-mono font-semibold tabular-nums">
+                        {fmtCurrencyExact(b.amount)}
                       </span>
                     </div>
-                    <span className="font-mono font-semibold tabular-nums">
-                      {fmtCurrencyExact(b.amount)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div className="mt-4 grid grid-cols-7 gap-1 border-t border-[#eeebe4] pt-3 text-center text-[11px]">
-                {Array.from({ length: 31 }, (_, i) => i + 1).map((day) => {
-                  const items = dueByDay.get(day);
-                  const hasDue = Boolean(items && items.length > 0);
-                  return (
-                    <div
-                      key={day}
-                      title={
-                        items
-                          ? items.map((it) => `${it.name}: ${fmtCurrency(it.amount)}`).join("\n")
-                          : `Day ${day}`
-                      }
-                      className={`rounded py-1 font-mono tabular-nums ${
-                        hasDue
-                          ? "bg-[#14533c] font-bold text-white"
-                          : "bg-[#faf9f6] text-[#8f8c85]"
-                      }`}
-                    >
-                      {day}
-                    </div>
-                  );
-                })}
+                  ))
+                )}
               </div>
             </div>
 
@@ -824,22 +1339,43 @@ function DebtsContent() {
                   </p>
                 </div>
 
-                <div className="inline-flex rounded-lg border border-[#e4e1da] p-0.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex rounded-lg border border-[#e4e1da] p-0.5 text-xs">
+                    <button
+                      onClick={() => setIouTab("owed_by_me")}
+                      className={`rounded-md px-2.5 py-1 font-medium ${
+                        iouTab === "owed_by_me" ? "bg-[#14533c] text-white" : "text-[#6d6a64]"
+                      }`}
+                    >
+                      Whom I Owe
+                    </button>
+                    <button
+                      onClick={() => setIouTab("owed_to_me")}
+                      className={`rounded-md px-2.5 py-1 font-medium ${
+                        iouTab === "owed_to_me" ? "bg-[#14533c] text-white" : "text-[#6d6a64]"
+                      }`}
+                    >
+                      Who Owes Me
+                    </button>
+                  </div>
+
                   <button
-                    onClick={() => setIouTab("owed_by_me")}
-                    className={`rounded-md px-2.5 py-1 font-medium ${
-                      iouTab === "owed_by_me" ? "bg-[#14533c] text-white" : "text-[#6d6a64]"
-                    }`}
+                    type="button"
+                    onClick={() =>
+                      setEditingPerson({
+                        personName: "",
+                        balance: 0,
+                        originalAmount: 0,
+                        dueNote: "Flexible / 0% APR",
+                        priority: state.personalDebts.length + 1,
+                        direction: iouTab,
+                        notes: "",
+                      })
+                    }
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#14533c] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#114431]"
                   >
-                    Whom I Owe
-                  </button>
-                  <button
-                    onClick={() => setIouTab("owed_to_me")}
-                    className={`rounded-md px-2.5 py-1 font-medium ${
-                      iouTab === "owed_to_me" ? "bg-[#14533c] text-white" : "text-[#6d6a64]"
-                    }`}
-                  >
-                    Who Owes Me
+                    <Plus className="h-3.5 w-3.5" />
+                    Add IOU
                   </button>
                 </div>
               </div>
@@ -927,23 +1463,36 @@ function DebtsContent() {
 
           {/* Payment Log History */}
           <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-[#171614]">
-              <History className="h-4 w-4 text-[#6d6a64]" />
-              Recorded Debt Payments
-            </h2>
-            {state.debtPaymentLogs.length === 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-[#171614]">
+                <History className="h-4 w-4 text-[#6d6a64]" />
+                Recorded Debt Payments
+              </h2>
+              <Link
+                href="/transactions?type=payment"
+                className="text-xs font-medium text-[#14533c] hover:underline"
+              >
+                View all in Ledger →
+              </Link>
+            </div>
+            {recordedPayments.length === 0 ? (
               <p className="mt-3 text-xs text-[#8f8c85]">No recorded debt payments yet.</p>
             ) : (
               <div className="mt-3 divide-y divide-[#eeebe4]">
-                {state.debtPaymentLogs.map((log) => (
-                  <div key={log.id} className="flex items-center justify-between py-2 text-xs">
-                    <div>
-                      <span className="font-medium text-[#171614]">{log.targetName}</span>
-                      <span className="ml-2 text-[#8f8c85]">
-                        {log.paidAt.slice(0, 10)} • {log.note}
-                      </span>
+                {recordedPayments.map((log) => (
+                  <div key={log.id} className="flex items-center justify-between gap-3 py-2.5 text-xs">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-[#171614]">{log.title}</span>
+                        <span className="rounded border border-[#14533c]/25 bg-[#eef5f1] px-1.5 py-0.5 text-[10px] font-medium text-[#14533c]">
+                          {log.categoryLabel}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[#8f8c85]">
+                        {log.date} • {log.subtitle}
+                      </p>
                     </div>
-                    <span className="font-mono font-semibold text-emerald-600 tabular-nums">
+                    <span className="shrink-0 font-mono font-semibold text-emerald-600 tabular-nums">
                       -{fmtCurrencyExact(log.amount)}
                     </span>
                   </div>
@@ -952,7 +1501,7 @@ function DebtsContent() {
             )}
           </div>
         </>
-      )}
+      ) : null}
 
       {/* Edit / Add Credit Card Modal */}
       {editingCard && (
@@ -1077,8 +1626,8 @@ function DebtsContent() {
                     "other",
                   ] as Array<keyof CardRewards>
                 ).map((cat) => (
-                  <label key={cat} className="text-xs capitalize text-[#5b5853]">
-                    {cat}
+                  <label key={cat} className="text-xs text-[#5b5853]">
+                    {SPEND_CATEGORY_LABELS[cat]}
                     <input
                       type="number"
                       step="0.5"

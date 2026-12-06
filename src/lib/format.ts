@@ -1,3 +1,5 @@
+import { inferCategoryFromMerchant } from "./categories.ts";
+
 export function fmtCurrency(value: number, decimals = 0): string {
   const abs = Math.abs(value);
   const formatted = abs.toLocaleString("en-US", {
@@ -107,6 +109,13 @@ export function parseCsvTransactions(
   return results;
 }
 
+export function localIsoDate(d: Date = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 function normalizeDate(raw: string): string {
   const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
@@ -117,21 +126,11 @@ function normalizeDate(raw: string): string {
     const yyyy = usMatch[3].length === 2 ? `20${usMatch[3]}` : usMatch[3];
     return `${yyyy}-${mm}-${dd}`;
   }
-  return new Date().toISOString().slice(0, 10);
+  return localIsoDate();
 }
 
 function guessCategory(merchant: string): string {
-  const m = merchant.toLowerCase();
-  if (m.includes("grocery") || m.includes("walmart") || m.includes("rouses") || m.includes("whole foods") || m.includes("trader"))
-    return "Groceries & Household";
-  if (m.includes("shell") || m.includes("exxon") || m.includes("chevron") || m.includes("fuel"))
-    return "Gas & Auto Insurance";
-  if (m.includes("coffee") || m.includes("starbucks") || m.includes("restaurant") || m.includes("cafe") || m.includes("bistro"))
-    return "Dining & Coffee";
-  if (m.includes("netflix") || m.includes("spotify") || m.includes("hulu") || m.includes("entergy") || m.includes("at&t"))
-    return "Utilities, Phone & Internet";
-  if (m.includes("amazon") || m.includes("target")) return "Shopping & Personal";
-  return "Other";
+  return inferCategoryFromMerchant(merchant);
 }
 
 function escapeCsvCell(val: string | number): string {

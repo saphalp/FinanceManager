@@ -8,7 +8,8 @@ import {
   ArrowRight,
   CheckCircle2,
   Plus,
-} from"lucide-react";
+  X,
+} from "lucide-react";
 import { useFinance } from"@/components/FinanceProvider";
 import {
   computeMonthlyCashFlowSeries,
@@ -21,58 +22,76 @@ import { computeFinancialSummary } from"@/lib/finance-engine";
 import { computeTrendCallouts, computeWeeklySummary, formatMerchantLink } from"@/lib/insights-engine";
 import { computeEndOfMonthForecast, computeThirtyDayBillsTimeline } from"@/lib/forecast-engine";
 import { fmtCurrency, fmtCurrencyExact } from"@/lib/format";
+import { getCategoryDefaultType, isPaymentCategory } from"@/lib/categories";
 import { CashFlowProjectionChart, CategoryPieChart } from "@/components/Charts";
 
 export default function DashboardPage() {
   const router = useRouter();
-  const { state, loading, saving, dateBounds, addTransaction } = useFinance();
+  const {
+    state,
+    loading,
+    saving,
+    dateBounds,
+    todayIso,
+    refDate,
+    addTransaction,
+    dismissAlert,
+  } = useFinance();
 
   const [showQuickTx, setShowQuickTx] = useState(false);
   const [txMerchant, setTxMerchant] = useState("");
   const [txAmount, setTxAmount] = useState("");
-  const [txCategory, setTxCategory] = useState("Groceries & Household");
+  const [txCategory, setTxCategory] = useState("");
   const [txType, setTxType] = useState<"expense" | "income" | "payment">("expense");
   const [txAccount, setTxAccount] = useState("Primary Checking");
 
+  const budgetCategories = useMemo(
+    () => (state ? Array.from(new Set(state.budgets.map((b) => b.category))) : []),
+    [state]
+  );
+
   const monthSummary = useMemo(
-    () => (state ? computeThisMonthSummary(state, dateBounds) : null),
-    [state, dateBounds]
+    () => (state ? computeThisMonthSummary(state, dateBounds, refDate) : null),
+    [state, dateBounds, refDate]
   );
   const finSummary = useMemo(
     () => (state ? computeFinancialSummary(state) : null),
     [state]
   );
   const cashFlowSeries = useMemo(
-    () => (state ? computeMonthlyCashFlowSeries(state) : []),
-    [state]
+    () => (state ? computeMonthlyCashFlowSeries(state, refDate) : []),
+    [state, refDate]
   );
   const attentionItems = useMemo(
-    () => (state ? computeNeedsAttention(state, dateBounds) : []),
-    [state, dateBounds]
+    () => (state ? computeNeedsAttention(state, dateBounds, refDate) : []),
+    [state, dateBounds, refDate]
   );
   const spendingBreakdown = useMemo(
-    () => (state ? computeSpendingBreakdown(state.transactions, dateBounds) : { totalSpent: 0, items: [] }),
-    [state, dateBounds]
+    () =>
+      state
+        ? computeSpendingBreakdown(state.transactions, dateBounds, budgetCategories)
+        : { totalSpent: 0, items: [] },
+    [state, dateBounds, budgetCategories]
   );
   const upcomingBills = useMemo(
-    () => (state ? computeUpcomingBills(state, 14) : []),
-    [state]
+    () => (state ? computeUpcomingBills(state, 14, refDate) : []),
+    [state, refDate]
   );
   const weeklySummary = useMemo(
-    () => (state ? computeWeeklySummary(state.transactions) : null),
-    [state]
+    () => (state ? computeWeeklySummary(state.transactions, refDate) : null),
+    [state, refDate]
   );
   const trendCallouts = useMemo(
-    () => (state ? computeTrendCallouts(state.transactions) : []),
-    [state]
+    () => (state ? computeTrendCallouts(state.transactions, refDate) : []),
+    [state, refDate]
   );
   const eomForecast = useMemo(
-    () => (state ? computeEndOfMonthForecast(state) : null),
-    [state]
+    () => (state ? computeEndOfMonthForecast(state, refDate) : null),
+    [state, refDate]
   );
   const next30Bills = useMemo(
-    () => (state ? computeThirtyDayBillsTimeline(state) : []),
-    [state]
+    () => (state ? computeThirtyDayBillsTimeline(state, refDate) : []),
+    [state, refDate]
   );
 
   if (loading || !state || !monthSummary || !finSummary || !weeklySummary || !eomForecast) {
@@ -87,14 +106,18 @@ export default function DashboardPage() {
   const handleQuickTx = async (e: React.FormEvent) => {
     e.preventDefault();
     const amt = Number.parseFloat(txAmount);
+    const activeCategory =
+      txCategory && budgetCategories.includes(txCategory)
+        ? txCategory
+        : (budgetCategories[0] ?? "");
     if (!txMerchant.trim() || Number.isNaN(amt) || amt <= 0) return;
     await addTransaction({
       merchant: txMerchant.trim(),
       amount: amt,
-      category: txCategory,
+      category: activeCategory,
       type: txType,
       accountName: txAccount,
-      date: new Date().toISOString().slice(0, 10),
+      date: todayIso,
       notes:"",
     });
     setTxMerchant("");
@@ -195,6 +218,15 @@ export default function DashboardPage() {
             <p className="mt-1 font-mono text-lg font-semibold text-[#171614] tabular-nums">
               -{fmtCurrencyExact(monthSummary.moneyOut)}
             </p>
+            {(monthSummary.cardPaymentsPaid > 0 || monthSummary.nonCardDebtPaymentsPaid > 0) && (
+              <p className="mt-0.5 text-[11px] text-[#8f8c85] tabular-nums">
+                {monthSummary.nonCardDebtPaymentsPaid > 0
+                  ? `${fmtCurrency(monthSummary.expenseOut)} exp + ${fmtCurrency(
+                      monthSummary.nonCardDebtPaymentsPaid
+                    )} loan pmt`
+                  : `Excl. ${fmtCurrency(monthSummary.cardPaymentsPaid)} card payoffs`}
+              </p>
+            )}
           </Link>
 
           <Link
@@ -261,27 +293,46 @@ export default function DashboardPage() {
             </select>
             <select
               value={txType}
-              onChange={(e) => setTxType(e.target.value as"expense" | "income" | "payment")}
+              onChange={(e) => {
+                const nextType = e.target.value as "expense" | "income" | "payment";
+                setTxType(nextType);
+                if (nextType === "payment") {
+                  const paymentMatch = budgetCategories.find((c) => isPaymentCategory(c));
+                  if (paymentMatch) setTxCategory(paymentMatch);
+                } else if (nextType === "expense" && isPaymentCategory(txCategory)) {
+                  const firstExpenseCat = budgetCategories.find((c) => !isPaymentCategory(c));
+                  if (firstExpenseCat) setTxCategory(firstExpenseCat);
+                }
+              }}
               className="rounded-lg border border-[#dedad1] bg-white px-2.5 py-1.5 text-xs"
             >
               <option value="expense">Expense</option>
-              <option value="payment">Debt Payment</option>
+              <option value="payment">Payment</option>
               <option value="income">Income</option>
             </select>
             <div className="flex gap-1.5">
               <select
-                value={txCategory}
-                onChange={(e) => setTxCategory(e.target.value)}
+                value={
+                  txCategory && budgetCategories.includes(txCategory)
+                    ? txCategory
+                    : (budgetCategories[0] ?? "")
+                }
+                onChange={(e) => {
+                  const nextCat = e.target.value;
+                  setTxCategory(nextCat);
+                  setTxType(getCategoryDefaultType(nextCat));
+                }}
                 className="w-full rounded-lg border border-[#dedad1] bg-white px-2 py-1.5 text-xs"
               >
-                {state.budgets.map((b) => (
-                  <option key={b.id} value={b.category}>
-                    {b.category}
-                  </option>
-                ))}
-                <option value="Income">Income</option>
-                <option value="Debt Payment">Debt Payment</option>
-                <option value="Uncategorized">Uncategorized</option>
+                {budgetCategories.length === 0 ? (
+                  <option value="">No budget categories yet</option>
+                ) : (
+                  budgetCategories.map((cat) => (
+                    <option key={cat} value={cat}>
+                      {cat}
+                    </option>
+                  ))
+                )}
               </select>
               <button
                 type="submit"
@@ -344,30 +395,43 @@ export default function DashboardPage() {
           ) : (
             <div className="divide-y divide-[#eeebe4]">
               {attentionItems.map((item) => (
-                <Link
+                <div
                   key={item.id}
-                  href={item.href}
-                  className="flex items-center justify-between gap-3 py-2.5 transition-colors hover:bg-[#f7f6f2]"
+                  className="flex items-center justify-between gap-2 py-2.5"
                 >
-                  <div className="flex items-start gap-2.5 min-w-0">
-                    <AlertCircle
-                      className={`mt-0.5 h-4 w-4 shrink-0 ${
-                        item.severity === "danger"
-                          ? "text-red-700"
-                          : "text-amber-700"
-                      }`}
-                    />
-                    <div className="min-w-0">
-                      <p className="truncate text-xs font-semibold text-[#171614]">
-                        {item.title}
-                      </p>
-                      <p className="truncate text-[11px] text-[#6d6a64]">
-                        {item.detail}
-                      </p>
+                  <Link
+                    href={item.href}
+                    className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded transition-colors hover:bg-[#f7f6f2]"
+                  >
+                    <div className="flex min-w-0 items-start gap-2.5">
+                      <AlertCircle
+                        className={`mt-0.5 h-4 w-4 shrink-0 ${
+                          item.severity === "danger"
+                            ? "text-red-700"
+                            : "text-amber-700"
+                        }`}
+                      />
+                      <div className="min-w-0">
+                        <p className="truncate text-xs font-semibold text-[#171614]">
+                          {item.title}
+                        </p>
+                        <p className="truncate text-[11px] text-[#6d6a64]">
+                          {item.detail}
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                  <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[#8f8c85]" />
-                </Link>
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0 text-[#8f8c85]" />
+                  </Link>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={() => dismissAlert(item.id)}
+                    className="shrink-0 rounded p-1 text-[#8f8c85] hover:bg-[#f2efe8] hover:text-red-600"
+                    title="Dismiss alert"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               ))}
             </div>
           )}

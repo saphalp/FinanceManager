@@ -22,6 +22,7 @@ export async function POST(req: NextRequest) {
       question?: string;
       history?: IncomingHistoryItem[];
       timeRange?: TimeRangeSelection;
+      todayIso?: string;
     };
 
     const question = (body.question ?? "").trim();
@@ -30,13 +31,17 @@ export async function POST(req: NextRequest) {
     }
 
     const state = await getFinanceState();
+    const refDate =
+      body.todayIso && /^\d{4}-\d{2}-\d{2}$/.test(body.todayIso)
+        ? new Date(`${body.todayIso}T12:00:00`)
+        : new Date();
     const timeRange: TimeRangeSelection = body.timeRange ?? {
       preset: "this_month",
       customStart: "",
       customEnd: "",
     };
-    const bounds = resolveTimeRangeBounds(timeRange);
-    const localReply = answerFinanceQuestion(question, state, bounds);
+    const bounds = resolveTimeRangeBounds(timeRange, refDate);
+    const localReply = answerFinanceQuestion(question, state, bounds, refDate);
 
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
@@ -48,7 +53,7 @@ export async function POST(req: NextRequest) {
     }
 
     const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
-    const context = buildFinanceChatContext(question, state, bounds);
+    const context = buildFinanceChatContext(question, state, bounds, refDate);
 
     const priorTurns = (body.history ?? []).slice(-8).map((item) => ({
       role: item.role === "assistant" ? "model" : "user",
