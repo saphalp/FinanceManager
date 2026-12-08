@@ -941,7 +941,8 @@ export function computeRecordedDebtPayments(
       date: tx.date,
       amount: round2(tx.amount),
       subtitle: tx.notes ? `${tx.accountName} • ${tx.notes}` : tx.accountName,
-      source: tx.notes === "Synced" ? "synced" : "ledger",
+      source:
+        tx.notes === "Synced" || tx.notes === "Synced (Pending)" ? "synced" : "ledger",
     });
   }
 

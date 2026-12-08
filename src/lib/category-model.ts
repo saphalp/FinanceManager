@@ -138,7 +138,9 @@ export function trainCategoryClassifier(
     const tx = expenses[idx];
     const recencyMultiplier = 0.85 + 0.65 * ((idx + 1) / n); // 0.85 .. 1.5
     const manualBoost =
-      tx.notes !== "Synced" && tx.notes !== "CSV Import" ? 1.6 : 1.0;
+      tx.notes !== "Synced" && tx.notes !== "Synced (Pending)" && tx.notes !== "CSV Import"
+        ? 1.6
+        : 1.0;
 
     const features = extractTransactionFeatures({
       merchant: tx.merchant,

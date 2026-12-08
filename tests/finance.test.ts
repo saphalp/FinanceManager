@@ -31,6 +31,9 @@ import {
   simulatePortfolioGrowth,
 } from "../src/lib/investments-engine.ts";
 import {
+  deduplicateByExternalId,
+  findSupersededPendingIds,
+  foldPlaidSyncPages,
   formatRelativeSyncAge,
   getLatestSyncTimestamp,
   hasStaleConnections,
@@ -2245,5 +2248,116 @@ describe("unified categories & Credit Card Payment vs IOU Payment semantics", ()
     assert.equal(isBankCreditCardPaymentSignal("VENMO PAYMENT"), false);
     assert.equal(isBankCreditCardPaymentSignal("CHASE CREDIT CRD AUTOPAY"), true);
     assert.equal(isBankCreditCardPaymentSignal("ONLINE TRANSFER", "", "TRANSFER_OUT"), false);
+  });
+});
+
+describe("transaction polling deduplication", () => {
+  it("folds Plaid added, modified, removed, and pending_transaction_id without leaving pending duplicates", () => {
+    const folded = foldPlaidSyncPages([
+      {
+        added: [
+          {
+            transaction_id: "tx_pending_1",
+            account_id: "acct_1",
+            date: "2026-12-05",
+            name: "STARBUCKS #123",
+            amount: 5.75,
+            pending: true,
+          },
+          {
+            transaction_id: "tx_regular_1",
+            account_id: "acct_1",
+            date: "2026-12-05",
+            name: "ROUSES MARKET",
+            amount: 42.1,
+            pending: false,
+          },
+        ],
+        removed: [{ transaction_id: "tx_old_pending_0" }],
+      },
+      {
+        added: [
+          {
+            transaction_id: "tx_posted_1",
+            account_id: "acct_1",
+            date: "2026-12-06",
+            name: "Starbucks",
+            merchant_name: "Starbucks",
+            amount: 5.75,
+            pending: false,
+            pending_transaction_id: "tx_pending_1",
+          },
+        ],
+        modified: [
+          {
+            transaction_id: "tx_regular_1",
+            account_id: "acct_1",
+            date: "2026-12-05",
+            name: "ROUSES MARKET #12",
+            merchant_name: "Rouses Market",
+            amount: 42.1,
+            pending: false,
+          },
+        ],
+        removed: [{ transaction_id: "tx_pending_1" }],
+      },
+    ]);
+
+    assert.deepEqual(
+      folded.added.map((t) => t.transaction_id),
+      ["tx_posted_1"]
+    );
+    assert.deepEqual(
+      folded.modified.map((t) => t.transaction_id),
+      ["tx_regular_1"]
+    );
+    assert.deepEqual(
+      folded.removedTransactionIds.sort(),
+      ["tx_old_pending_0", "tx_pending_1"]
+    );
+  });
+
+  it("deduplicates batch items by externalId and matches superseded pending rows 1-to-1", () => {
+    const deduped = deduplicateByExternalId([
+      { externalId: "plaid-tx:1", amount: 10 },
+      { externalId: "plaid-tx:1", amount: 12 },
+      { externalId: "plaid-tx:2", amount: 20 },
+    ]);
+    assert.deepEqual(deduped, [
+      { externalId: "plaid-tx:1", amount: 12 },
+      { externalId: "plaid-tx:2", amount: 20 },
+    ]);
+
+    // Two identical same-day pending coffees, only one posted so far -> removes only 1 pending row
+    const superseded = findSupersededPendingIds(
+      [
+        {
+          accountKey: "card:1",
+          type: "expense",
+          amount: 5.75,
+          date: "2026-12-06",
+          merchantNorm: "starbucks",
+        },
+      ],
+      [
+        {
+          id: 101,
+          accountKey: "card:1",
+          type: "expense",
+          amount: 5.75,
+          date: "2026-12-05",
+          merchantNorm: "starbucks",
+        },
+        {
+          id: 102,
+          accountKey: "card:1",
+          type: "expense",
+          amount: 5.75,
+          date: "2026-12-05",
+          merchantNorm: "starbucks",
+        },
+      ]
+    );
+    assert.deepEqual(superseded, [101]);
   });
 });

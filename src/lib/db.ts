@@ -40,6 +40,11 @@ import {
   TransactionSplit,
 } from "./types";
 import { normalizeSecurityType } from "./investments-engine";
+import {
+  deduplicateByExternalId,
+  findSupersededPendingIds,
+  isSyncedTransactionNote,
+} from "./sync-utils";
 
 declare global {
   var __supabaseClient: SupabaseClient | undefined;
@@ -620,7 +625,7 @@ export async function getFinanceState(): Promise<FinanceState> {
       // Heal synced bank transactions that were mistakenly tagged Credit Card Payment
       if (
         !belongsToCard &&
-        t.notes === "Synced" &&
+        isSyncedTransactionNote(t.notes) &&
         t.category === "Credit Card Payment" &&
         !isBankCreditCardPaymentSignal(t.merchant, "", undefined) &&
         !t.merchant.toLowerCase().includes("payment to ")
@@ -1659,12 +1664,24 @@ export interface SyncedCardInput {
 
 export interface SyncedTxInput {
   externalId: string;
+  accountExternalId?: string;
   accountName: string;
   date: string;
   merchant: string;
   category: string;
   amount: number;
   type: "expense" | "income" | "payment";
+  pending?: boolean;
+}
+
+export interface SyncedTxApplyOptions {
+  modifiedTxs?: SyncedTxInput[];
+  removedExternalIds?: string[];
+  reconcileWindow?: {
+    externalIdPrefix: string;
+    minDate: string;
+    validExternalIds: string[];
+  } | null;
 }
 
 export interface SyncedAutoLoanInput {
@@ -1724,12 +1741,28 @@ function inferSyncedCardRewards(name: string, issuer: string): string {
   return JSON.stringify(base);
 }
 
+async function deleteTransactionsInChunks(
+  supabase: SupabaseClient,
+  column: "id" | "external_id",
+  values: Array<number | string>,
+  context: string
+): Promise<void> {
+  const unique = Array.from(new Set(values));
+  const CHUNK_SIZE = 200;
+  for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+    const chunk = unique.slice(i, i + CHUNK_SIZE);
+    const { error } = await supabase.from("transactions").delete().in(column, chunk);
+    throwIfError(error, context);
+  }
+}
+
 export async function applySyncedData(
   connectionId: number,
   banks: SyncedBankInput[],
   cards: SyncedCardInput[],
   txs: SyncedTxInput[],
-  autoLoan?: SyncedAutoLoanInput | null
+  autoLoan?: SyncedAutoLoanInput | null,
+  txOptions?: SyncedTxApplyOptions
 ): Promise<FinanceState> {
   const supabase = await ensureReady();
   const now = new Date().toISOString();
@@ -1737,6 +1770,10 @@ export async function applySyncedData(
   const syncedAccountNameMap = new Map<string, string>();
   const syncedCardIdByName = new Map<string, number>();
   const syncedBankIdByName = new Map<string, number>();
+  const syncedBankIdByExtId = new Map<string, number>();
+  const syncedBankNameByExtId = new Map<string, string>();
+  const syncedCardIdByExtId = new Map<string, number>();
+  const syncedCardNameByExtId = new Map<string, string>();
 
   for (const b of banks) {
     const { data: existing } = await supabase
@@ -1752,6 +1789,8 @@ export async function applySyncedData(
           : b.name;
       syncedAccountNameMap.set(b.name, persistedName);
       syncedBankIdByName.set(persistedName, existing.id);
+      syncedBankIdByExtId.set(b.externalId, existing.id);
+      syncedBankNameByExtId.set(b.externalId, persistedName);
       const { error } = await supabase
         .from("bank_accounts")
         .update({
@@ -1785,7 +1824,11 @@ export async function applySyncedData(
         .single();
       throwIfError(error, "Insert synced bank_account");
       syncedAccountNameMap.set(b.name, b.name);
-      if (inserted) syncedBankIdByName.set(b.name, inserted.id);
+      if (inserted) {
+        syncedBankIdByName.set(b.name, inserted.id);
+        syncedBankIdByExtId.set(b.externalId, inserted.id);
+      }
+      syncedBankNameByExtId.set(b.externalId, b.name);
     }
   }
 
@@ -1801,6 +1844,8 @@ export async function applySyncedData(
         existing.name && existing.name !== "Credit Card" ? existing.name : c.name;
       syncedAccountNameMap.set(c.name, persistedName);
       syncedCardIdByName.set(persistedName, existing.id);
+      syncedCardIdByExtId.set(c.externalId, existing.id);
+      syncedCardNameByExtId.set(c.externalId, persistedName);
       const { error } = await supabase
         .from("credit_cards")
         .update({
@@ -1843,79 +1888,278 @@ export async function applySyncedData(
         .single();
       throwIfError(error, "Insert synced credit_card");
       syncedAccountNameMap.set(c.name, c.name);
-      if (inserted) syncedCardIdByName.set(c.name, inserted.id);
+      if (inserted) {
+        syncedCardIdByName.set(c.name, inserted.id);
+        syncedCardIdByExtId.set(c.externalId, inserted.id);
+      }
+      syncedCardNameByExtId.set(c.externalId, c.name);
     }
   }
 
-  if (txs.length > 0) {
-    const { rules, model, budgetCategories } = await loadCategoryClassifier(supabase);
-    const txRowsToUpsert = txs
-      .filter((t) => {
-        const finalAcctName = syncedAccountNameMap.get(t.accountName) ?? t.accountName;
-        const cardId = syncedCardIdByName.get(finalAcctName) ?? null;
-        if (
-          cardId != null &&
-          (t.type === "payment" || isCreditCardPaymentSignal(t.merchant, t.category))
-        ) {
-          return false;
-        }
-        return true;
+  // 1. Delete explicitly removed or replaced pending transactions first
+  const removedExternalIds = txOptions?.removedExternalIds ?? [];
+  if (removedExternalIds.length > 0) {
+    await deleteTransactionsInChunks(
+      supabase,
+      "external_id",
+      removedExternalIds,
+      "Delete removed synced transactions"
+    );
+  }
+
+  const syncedBankIds = Array.from(syncedBankIdByExtId.values());
+  const syncedCardIds = Array.from(syncedCardIdByExtId.values());
+  const syncedAccountNames = Array.from(
+    new Set([
+      ...syncedAccountNameMap.values(),
+      ...syncedBankNameByExtId.values(),
+      ...syncedCardNameByExtId.values(),
+    ])
+  );
+
+  // 2. Reconcile authoritative active transaction window when provided (purges legacy pending duplicates)
+  const reconcile = txOptions?.reconcileWindow;
+  if (
+    reconcile &&
+    reconcile.minDate &&
+    (syncedBankIds.length > 0 || syncedCardIds.length > 0 || syncedAccountNames.length > 0)
+  ) {
+    const validSet = new Set(reconcile.validExternalIds);
+    const { data: existingWindowRows, error: winErr } = await supabase
+      .from("transactions")
+      .select("id, external_id, account_id, card_id, account_name")
+      .like("external_id", `${reconcile.externalIdPrefix}%`)
+      .gte("date", reconcile.minDate);
+    throwIfError(winErr, "Query synced transactions for reconciliation");
+
+    const bankIdSet = new Set(syncedBankIds);
+    const cardIdSet = new Set(syncedCardIds);
+    const acctNameSet = new Set(syncedAccountNames);
+    const orphanedIds = (existingWindowRows ?? [])
+      .filter((r) => {
+        if (!r.external_id || validSet.has(r.external_id)) return false;
+        const belongsToBank = r.account_id != null && bankIdSet.has(r.account_id);
+        const belongsToCard = r.card_id != null && cardIdSet.has(r.card_id);
+        const belongsByName =
+          r.account_id == null &&
+          r.card_id == null &&
+          acctNameSet.has(String(r.account_name ?? ""));
+        return belongsToBank || belongsToCard || belongsByName;
       })
-      .map((t) => {
-        const finalAcctName = syncedAccountNameMap.get(t.accountName) ?? t.accountName;
-        const cardId = syncedCardIdByName.get(finalAcctName) ?? null;
-        const normalizedType =
-          isPaymentCategory(t.category) || (cardId != null && t.type === "income")
-            ? "payment"
-            : t.type;
-        const baseCat =
-          normalizedType === "payment" &&
-          (t.category === "Income" || t.category === "Other" || t.category === "Uncategorized")
-            ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, t.merchant, {
-                allowPaymentCategories: true,
-                unmappedFallback: "Credit Card Payment",
-              })
-            : normalizeLegacyCategory(t.category, {
+      .map((r) => r.id as number);
+
+    if (orphanedIds.length > 0) {
+      await deleteTransactionsInChunks(
+        supabase,
+        "id",
+        orphanedIds,
+        "Delete orphaned duplicate synced transactions"
+      );
+    }
+  }
+
+  const dedupedAdded = deduplicateByExternalId(txs);
+  const dedupedModified = deduplicateByExternalId(txOptions?.modifiedTxs ?? []);
+
+  if (dedupedAdded.length > 0 || dedupedModified.length > 0) {
+    const { rules, model, budgetCategories } = await loadCategoryClassifier(supabase);
+
+    const resolveTargetAccount = (t: SyncedTxInput) => {
+      const extBankId = t.accountExternalId
+        ? syncedBankIdByExtId.get(t.accountExternalId) ?? null
+        : null;
+      const extCardId = t.accountExternalId
+        ? syncedCardIdByExtId.get(t.accountExternalId) ?? null
+        : null;
+      const extName = t.accountExternalId
+        ? syncedBankNameByExtId.get(t.accountExternalId) ??
+          syncedCardNameByExtId.get(t.accountExternalId)
+        : undefined;
+      const finalAcctName =
+        extName ?? syncedAccountNameMap.get(t.accountName) ?? t.accountName;
+      const bankId = extBankId ?? syncedBankIdByName.get(finalAcctName) ?? null;
+      const cardId = extCardId ?? syncedCardIdByName.get(finalAcctName) ?? null;
+      return { finalAcctName, bankId, cardId };
+    };
+
+    const prepareTxRow = (t: SyncedTxInput) => {
+      const { finalAcctName, bankId, cardId } = resolveTargetAccount(t);
+      if (
+        cardId != null &&
+        (t.type === "payment" || isCreditCardPaymentSignal(t.merchant, t.category))
+      ) {
+        return null;
+      }
+      const normalizedType =
+        isPaymentCategory(t.category) || (cardId != null && t.type === "income")
+          ? "payment"
+          : t.type;
+      const baseCat =
+        normalizedType === "payment" &&
+        (t.category === "Income" || t.category === "Other" || t.category === "Uncategorized")
+          ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, t.merchant, {
+              allowPaymentCategories: true,
+              unmappedFallback: "Credit Card Payment",
+            })
+          : normalizeLegacyCategory(t.category, {
+              merchant: t.merchant,
+              isCardAccount: cardId != null,
+              txType: normalizedType,
+            });
+      const classified =
+        normalizedType === "expense"
+          ? classifyExpenseTransaction(
+              {
                 merchant: t.merchant,
-                isCardAccount: cardId != null,
-                txType: normalizedType,
-              });
-        const classified =
-          normalizedType === "expense"
-            ? classifyExpenseTransaction(
-                {
-                  merchant: t.merchant,
-                  amount: t.amount,
-                  accountName: finalAcctName,
-                  fallbackCategory: baseCat,
-                },
-                rules,
-                model
-              ).category
-            : baseCat;
-        return {
-          external_id: t.externalId,
-          account_id: syncedBankIdByName.get(finalAcctName) ?? null,
-          card_id: cardId,
-          account_name: finalAcctName,
-          date: t.date,
-          merchant: t.merchant,
-          category:
-            budgetCategories.length > 0 && normalizedType !== "income"
-              ? matchToUserBudgetCategory(classified, budgetCategories, t.merchant, {
-                  allowPaymentCategories: normalizedType === "payment",
-                  unmappedFallback: classified,
-                })
-              : classified,
-          amount: t.amount,
-          type: normalizedType,
-          notes: "Synced",
-        };
-      });
-    if (txRowsToUpsert.length > 0) {
+                amount: t.amount,
+                accountName: finalAcctName,
+                fallbackCategory: baseCat,
+              },
+              rules,
+              model
+            ).category
+          : baseCat;
+      return {
+        external_id: t.externalId,
+        account_id: bankId,
+        card_id: cardId,
+        account_name: finalAcctName,
+        date: t.date,
+        merchant: t.merchant,
+        category:
+          budgetCategories.length > 0 && normalizedType !== "income"
+            ? matchToUserBudgetCategory(classified, budgetCategories, t.merchant, {
+                allowPaymentCategories: normalizedType === "payment",
+                unmappedFallback: classified,
+              })
+            : classified,
+        amount: t.amount,
+        type: normalizedType,
+        notes: t.pending ? "Synced (Pending)" : "Synced",
+      };
+    };
+
+    const preparedAdded = dedupedAdded
+      .map(prepareTxRow)
+      .filter((r): r is NonNullable<typeof r> => r !== null);
+    const preparedModified = dedupedModified
+      .map(prepareTxRow)
+      .filter((r): r is NonNullable<typeof r> => r !== null);
+
+    // 3. Fallback cleanup: delete any existing "Synced (Pending)" row superseded by a posted tx
+    const postedCandidates = [...preparedAdded, ...preparedModified]
+      .filter((r) => r.notes === "Synced")
+      .map((r) => ({
+        accountKey:
+          r.card_id != null
+            ? `card:${r.card_id}`
+            : r.account_id != null
+            ? `bank:${r.account_id}`
+            : `name:${r.account_name}`,
+        type: r.type,
+        amount: r.amount,
+        date: r.date,
+        merchantNorm: normalizeMerchantKey(r.merchant),
+      }));
+
+    if (postedCandidates.length > 0) {
+      const { data: pendingRows, error: pendErr } = await supabase
+        .from("transactions")
+        .select("id, account_id, card_id, account_name, date, merchant, amount, type")
+        .eq("notes", "Synced (Pending)");
+      throwIfError(pendErr, "Fetch pending synced transactions");
+
+      if (pendingRows && pendingRows.length > 0) {
+        const supersededIds = findSupersededPendingIds(
+          postedCandidates,
+          pendingRows.map((p) => ({
+            id: p.id as number,
+            accountKey:
+              p.card_id != null
+                ? `card:${p.card_id}`
+                : p.account_id != null
+                ? `bank:${p.account_id}`
+                : `name:${String(p.account_name ?? "")}`,
+            type: String(p.type),
+            amount: Number(p.amount),
+            date: String(p.date),
+            merchantNorm: normalizeMerchantKey(String(p.merchant ?? "")),
+          }))
+        );
+        if (supersededIds.length > 0) {
+          await deleteTransactionsInChunks(
+            supabase,
+            "id",
+            supersededIds,
+            "Delete superseded pending transactions"
+          );
+        }
+      }
+    }
+
+    // 4. Apply modified transaction updates without clobbering manual categories/splits
+    const missingModifiedRows: typeof preparedModified = [];
+    if (preparedModified.length > 0) {
+      const modExtIds = preparedModified.map((r) => r.external_id);
+      const existingByExtId = new Map<
+        string,
+        { id: number; category: string; splits_json: string | null }
+      >();
+      const CHUNK = 200;
+      for (let i = 0; i < modExtIds.length; i += CHUNK) {
+        const { data: existingMods, error: modFetchErr } = await supabase
+          .from("transactions")
+          .select("id, external_id, category, splits_json")
+          .in("external_id", modExtIds.slice(i, i + CHUNK));
+        throwIfError(modFetchErr, "Fetch modified synced transactions");
+        for (const row of existingMods ?? []) {
+          if (row.external_id) {
+            existingByExtId.set(row.external_id, {
+              id: row.id as number,
+              category: String(row.category ?? ""),
+              splits_json: (row.splits_json as string | null) ?? null,
+            });
+          }
+        }
+      }
+
+      for (const mod of preparedModified) {
+        const existing = existingByExtId.get(mod.external_id);
+        if (!existing) {
+          missingModifiedRows.push(mod);
+          continue;
+        }
+        const keepExistingCategory =
+          Boolean(existing.splits_json) ||
+          (existing.category !== "" &&
+            existing.category !== "Uncategorized" &&
+            existing.category !== "Other");
+        const { error: updErr } = await supabase
+          .from("transactions")
+          .update({
+            account_id: mod.account_id,
+            card_id: mod.card_id,
+            account_name: mod.account_name,
+            date: mod.date,
+            merchant: mod.merchant,
+            category: keepExistingCategory ? existing.category : mod.category,
+            amount: mod.amount,
+            type: mod.type,
+            notes: mod.notes,
+          })
+          .eq("id", existing.id);
+        throwIfError(updErr, "Update modified synced transaction");
+      }
+    }
+
+    // 5. Upsert new transactions (chunked, ignoreDuplicates prevents re-inserting existing external_ids)
+    const rowsToInsert = [...preparedAdded, ...missingModifiedRows];
+    const UPSERT_CHUNK = 500;
+    for (let i = 0; i < rowsToInsert.length; i += UPSERT_CHUNK) {
+      const chunk = rowsToInsert.slice(i, i + UPSERT_CHUNK);
       const { error } = await supabase
         .from("transactions")
-        .upsert(txRowsToUpsert, { onConflict: "external_id", ignoreDuplicates: true });
+        .upsert(chunk, { onConflict: "external_id", ignoreDuplicates: true });
       throwIfError(error, "Upsert synced transactions");
     }
   }
@@ -1966,7 +2210,10 @@ export async function recategorizeTransaction(
   if (isPaymentCategory(category)) {
     updatePayload.type = "payment";
   }
-  if (currentTx && (currentTx.notes === "Synced" || currentTx.notes === "CSV Import")) {
+  if (
+    currentTx &&
+    (isSyncedTransactionNote(currentTx.notes) || currentTx.notes === "CSV Import")
+  ) {
     updatePayload.notes = "User categorized";
   }
 
