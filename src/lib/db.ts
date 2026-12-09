@@ -1929,7 +1929,8 @@ export async function applySyncedData(
       .from("transactions")
       .select("id, external_id, account_id, card_id, account_name")
       .like("external_id", `${reconcile.externalIdPrefix}%`)
-      .gte("date", reconcile.minDate);
+      .gte("date", reconcile.minDate)
+      .limit(15000);
     throwIfError(winErr, "Query synced transactions for reconciliation");
 
     const bankIdSet = new Set(syncedBankIds);
