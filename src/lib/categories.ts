@@ -2,8 +2,8 @@ import type { SpendCategory } from "./types.ts";
 
 export interface CategoryDefinition {
   name: string;
-  group: "spending" | "debt" | "income" | "other";
-  defaultType: "expense" | "income" | "payment";
+  group: "spending" | "debt" | "income" | "transfer" | "other";
+  defaultType: "expense" | "income" | "payment" | "transfer";
   rewardBucket: SpendCategory | null;
   defaultIsEssential: boolean;
   excludeFromRecurring: boolean;
@@ -143,6 +143,22 @@ export const CATEGORY_DEFINITIONS: CategoryDefinition[] = [
     aliases: ["payroll", "salary", "deposit"],
   },
   {
+    name: "Transfer",
+    group: "transfer",
+    defaultType: "transfer",
+    rewardBucket: null,
+    defaultIsEssential: false,
+    excludeFromRecurring: true,
+    budgetable: false,
+    aliases: [
+      "internal transfer",
+      "account transfer",
+      "ach transfer",
+      "savings transfer",
+      "self transfer",
+    ],
+  },
+  {
     name: "Uncategorized",
     group: "other",
     defaultType: "expense",
@@ -206,6 +222,24 @@ export function getCategoryDefinition(category: string): CategoryDefinition | un
   return BY_LOWER_NAME.get(category.trim().toLowerCase());
 }
 
+export const TRANSFER_CATEGORIES = new Set<string>([
+  "Transfer",
+  "Internal Transfer",
+  "Account Transfer",
+  "Self Transfer",
+]);
+
+export function isTransferCategory(category: string): boolean {
+  const clean = category.trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean === "transfer" ||
+    clean === "internal transfer" ||
+    clean === "account transfer" ||
+    clean === "self transfer"
+  );
+}
+
 export function isPaymentCategory(category: string): boolean {
   const clean = category.trim();
   if (!clean) return false;
@@ -219,9 +253,12 @@ export function isPaymentCategory(category: string): boolean {
   );
 }
 
-export function getCategoryDefaultType(category: string): "expense" | "income" | "payment" {
+export function getCategoryDefaultType(
+  category: string
+): "expense" | "income" | "payment" | "transfer" {
   const def = getCategoryDefinition(category);
   if (def) return def.defaultType;
+  if (isTransferCategory(category)) return "transfer";
   if (isPaymentCategory(category)) return "payment";
   if (category.trim().toLowerCase() === "income") return "income";
   return "expense";
@@ -292,12 +329,16 @@ export function normalizeLegacyCategory(
   opts?: {
     merchant?: string;
     isCardAccount?: boolean;
-    txType?: "expense" | "income" | "payment";
+    txType?: "expense" | "income" | "payment" | "transfer";
   }
 ): string {
   const clean = category.trim();
   const lower = clean.toLowerCase();
   const merch = (opts?.merchant ?? "").toLowerCase();
+
+  if (isTransferCategory(clean) || opts?.txType === "transfer") {
+    return "Transfer";
+  }
 
   if (lower === "debt payment") {
     if (
@@ -538,6 +579,7 @@ export function matchToUserBudgetCategory(
   if (budgetCategories.length === 0) return fallback;
 
   const trimmed = candidateCategory.trim();
+  if (isTransferCategory(trimmed)) return "Transfer";
   const candidates = options?.allowPaymentCategories
     ? budgetCategories
     : budgetCategories.filter((b) => !isPaymentCategory(b));

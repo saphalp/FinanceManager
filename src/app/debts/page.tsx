@@ -57,6 +57,7 @@ function DebtsContent() {
   const {
     state,
     loading,
+    todayIso,
     refDate: refDateObj,
     patchFinance,
     saveCard,
@@ -69,6 +70,9 @@ function DebtsContent() {
 
   const [viewMode, setViewMode] = useState<"accounts" | "calendar" | "optimizer">(initialView);
   const [strategy, setStrategy] = useState<DebtStrategy>("avalanche");
+  const [paydayWeekday, setPaydayWeekday] = useState<number | null>(4); // 4 = Thursday
+  const [weeklyTakeHomePay, setWeeklyTakeHomePay] = useState<number>(1400);
+  const [personalDebtMonthEndBudget, setPersonalDebtMonthEndBudget] = useState<number>(1000);
   const [customCardTotalBudget, setCustomCardTotalBudget] = useState<number | null>(null);
   const [calYM, setCalYM] = useState<{ year: number; month: number } | null>(null);
   const [selectedCalDay, setSelectedCalDay] = useState<number | null>(null);
@@ -128,6 +132,21 @@ function DebtsContent() {
       100;
   const activeExtra = Math.max(0, Math.round((activeCardTotalBudget - totalCardMinimums) * 100) / 100);
 
+  const scheduleStartDateIso = todayIso > "2026-12-16" ? todayIso : "2026-12-16";
+
+  const activeOwedPersonalDebts = useMemo(() => {
+    if (!state) return [];
+    return state.personalDebts.filter(
+      (d) => (d.direction ?? "owed_by_me") === "owed_by_me" && d.balance > 0
+    );
+  }, [state]);
+
+  const activePersonalDebtTotal = useMemo(
+    () => activeOwedPersonalDebts.reduce((s, d) => s + d.balance, 0),
+    [activeOwedPersonalDebts]
+  );
+  const firstOwedPersonalDebt = activeOwedPersonalDebts[0] ?? null;
+
   const cardPlan = useMemo(() => {
     if (!state) return null;
     const cardStrategy = strategy === "personal_first" ? "avalanche" : strategy;
@@ -137,9 +156,42 @@ function DebtsContent() {
       cardStrategy,
       activeCalYear,
       activeCalMonth,
-      refDateObj
+      refDateObj,
+      {
+        paydayWeekday,
+        weeklyPaycheckAmount: paydayWeekday !== null ? weeklyTakeHomePay : null,
+        scheduleStartDateIso,
+        preventNegativeCash: true,
+        personalDebtMonthlyBudget: personalDebtMonthEndBudget,
+        personalDebtStartYm: "2027-01",
+      }
     );
-  }, [state, activeCardTotalBudget, strategy, activeCalYear, activeCalMonth, refDateObj]);
+  }, [
+    state,
+    activeCardTotalBudget,
+    strategy,
+    activeCalYear,
+    activeCalMonth,
+    refDateObj,
+    paydayWeekday,
+    weeklyTakeHomePay,
+    scheduleStartDateIso,
+    personalDebtMonthEndBudget,
+  ]);
+
+  const effectiveSimExtra = useMemo(() => {
+    const guardedCardExtra = cardPlan
+      ? Math.max(0, Math.round((cardPlan.totalCardBudget - totalCardMinimums) * 100) / 100)
+      : activeExtra;
+    const personalExtra = activePersonalDebtTotal > 0 ? personalDebtMonthEndBudget : 0;
+    return Math.round((guardedCardExtra + personalExtra) * 100) / 100;
+  }, [
+    cardPlan,
+    totalCardMinimums,
+    activeExtra,
+    activePersonalDebtTotal,
+    personalDebtMonthEndBudget,
+  ]);
 
   const avalancheSim = useMemo(() => {
     if (!state) return null;
@@ -148,10 +200,10 @@ function DebtsContent() {
       state.autoLoan,
       state.personalDebts,
       "avalanche",
-      activeExtra,
+      effectiveSimExtra,
       true
     );
-  }, [state, activeExtra]);
+  }, [state, effectiveSimExtra]);
 
   const snowballSim = useMemo(() => {
     if (!state) return null;
@@ -160,10 +212,10 @@ function DebtsContent() {
       state.autoLoan,
       state.personalDebts,
       "snowball",
-      activeExtra,
+      effectiveSimExtra,
       true
     );
-  }, [state, activeExtra]);
+  }, [state, effectiveSimExtra]);
 
   const activeSim = useMemo(() => {
     if (!state) return null;
@@ -174,10 +226,10 @@ function DebtsContent() {
       state.autoLoan,
       state.personalDebts,
       strategy,
-      activeExtra,
+      effectiveSimExtra,
       true
     );
-  }, [state, strategy, activeExtra, avalancheSim, snowballSim]);
+  }, [state, strategy, effectiveSimExtra, avalancheSim, snowballSim]);
 
   const upcomingBills = useMemo(
     () => (state ? computeUpcomingBills(state, 31, refDateObj) : []),
@@ -358,21 +410,72 @@ function DebtsContent() {
                   Credit Card Budget &amp; Payoff Simulator
                 </h2>
                 <p className="mt-0.5 text-xs text-[#6d6a64]">
-                  Set how much you want to put toward all credit cards this month to compute optimal pay dates and payoff speed.
+                  Pulls current card balances, minimums due, and monthly expenses to schedule weekly payday card payments and payoff speed.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() =>
-                  patchFinance({
-                    taxSettings: { monthlyExtraDebtBudget: Math.round(activeExtra) },
-                  })
-                }
-                className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-3 py-1.5 text-xs font-medium text-[#171614] hover:bg-[#efede7] disabled:opacity-50"
-              >
-                Save as Default Budget
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-xs text-[#6d6a64]">
+                  <span>Payday:</span>
+                  <select
+                    value={paydayWeekday === null ? "auto" : String(paydayWeekday)}
+                    onChange={(e) =>
+                      setPaydayWeekday(e.target.value === "auto" ? null : Number(e.target.value))
+                    }
+                    className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-2.5 py-1.5 text-xs font-medium text-[#171614]"
+                  >
+                    <option value="4">Every Thursday (Payday)</option>
+                    <option value="5">Every Friday</option>
+                    <option value="3">Every Wednesday</option>
+                    <option value="1">Every Monday</option>
+                    <option value="auto">Auto (Due-Date Optimal)</option>
+                  </select>
+                </label>
+                {paydayWeekday !== null && (
+                  <label className="flex items-center gap-1 rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-2.5 py-1 text-xs text-[#6d6a64]">
+                    <span>Take-home:</span>
+                    <span className="font-mono text-[#8f8c85]">$</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step={50}
+                      value={weeklyTakeHomePay}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setWeeklyTakeHomePay(Number.isFinite(v) ? Math.max(0, v) : 0);
+                      }}
+                      className="w-16 bg-transparent font-mono text-xs font-semibold text-[#171614] tabular-nums focus:outline-none"
+                    />
+                    <span>/wk</span>
+                  </label>
+                )}
+                <label className="flex items-center gap-1 rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-2.5 py-1 text-xs text-[#6d6a64]">
+                  <span>Personal Debt (Jan+ End):</span>
+                  <span className="font-mono text-[#8f8c85]">$</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100}
+                    value={personalDebtMonthEndBudget}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setPersonalDebtMonthEndBudget(Number.isFinite(v) ? Math.max(0, v) : 0);
+                    }}
+                    className="w-16 bg-transparent font-mono text-xs font-semibold text-[#171614] tabular-nums focus:outline-none"
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() =>
+                    patchFinance({
+                      taxSettings: { monthlyExtraDebtBudget: Math.round(activeExtra) },
+                    })
+                  }
+                  className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-3 py-1.5 text-xs font-medium text-[#171614] hover:bg-[#efede7] disabled:opacity-50"
+                >
+                  Save as Default Budget
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
@@ -412,9 +515,62 @@ function DebtsContent() {
                       +{fmtCurrency(activeExtra)} extra
                     </span>
                   </div>
+                  <div className="mt-1 flex justify-between text-[11px] text-[#6d6a64] tabular-nums">
+                    <span>
+                      {cardPlan.paydaySchedule.length > 0
+                        ? `Avg ${fmtCurrency(activeCardTotalBudget / cardPlan.paydaySchedule.length)} / payday (${cardPlan.paydaySchedule.length} wks)`
+                        : "Single-date mode"}
+                    </span>
+                    <span>Expenses due: {fmtCurrency(cardPlan.upcomingExpensesTotal)}</span>
+                  </div>
+                  <div className="mt-2 grid grid-cols-3 gap-1.5 rounded-lg border border-[#e4e1da] bg-white p-2 text-[10px] tabular-nums">
+                    <div>
+                      <p className="text-[#8f8c85]">Start Bank Bal</p>
+                      <p className="font-mono font-semibold text-[#171614]">
+                        {fmtCurrency(cardPlan.startingCash)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[#8f8c85]">Paychecks</p>
+                      <p className="font-mono font-semibold text-emerald-700">
+                        +{fmtCurrency(cardPlan.projectedIncomeTotal)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[#8f8c85]">End Bank Bal</p>
+                      <p
+                        className={`font-mono font-semibold ${
+                          cardPlan.endingCash < 0 ? "text-red-600" : "text-[#14533c]"
+                        }`}
+                      >
+                        {fmtCurrency(cardPlan.endingCash)}
+                      </p>
+                    </div>
+                  </div>
                   {cardPlan.budgetShortfall > 0 && (
                     <p className="mt-2 rounded bg-red-50 px-2 py-1 text-[11px] text-red-700">
                       {fmtCurrency(cardPlan.budgetShortfall)} below required card minimums.
+                    </p>
+                  )}
+                  {(cardPlan.cardBudgetAdjustedBy > 0 || cardPlan.personalDebtAdjustedBy > 0) && (
+                    <p className="mt-2 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-800">
+                      Cash guard (balance ≥ $0): reduced{" "}
+                      {cardPlan.cardBudgetAdjustedBy > 0
+                        ? `card pays by ${fmtCurrency(cardPlan.cardBudgetAdjustedBy)}`
+                        : ""}
+                      {cardPlan.cardBudgetAdjustedBy > 0 && cardPlan.personalDebtAdjustedBy > 0
+                        ? " & "
+                        : ""}
+                      {cardPlan.personalDebtAdjustedBy > 0
+                        ? `personal debt by ${fmtCurrency(cardPlan.personalDebtAdjustedBy)}`
+                        : ""}
+                      . Scheduled cards: {fmtCurrency(cardPlan.totalCardBudget)}.
+                    </p>
+                  )}
+                  {cardPlan.personalDebtScheduled > 0 && cardPlan.personalDebtDay !== null && (
+                    <p className="mt-2 rounded border border-violet-200 bg-violet-50 px-2 py-1 text-[11px] text-violet-800">
+                      Personal debt budget: {fmtCurrency(cardPlan.personalDebtScheduled)} on final
+                      paycheck (Day {cardPlan.personalDebtDay}).
                     </p>
                   )}
                   {cardPlan.unallocatedExtra > 0 && (
@@ -632,6 +788,187 @@ function DebtsContent() {
             )}
           </div>
 
+          {/* Weekly Payday Schedule (Every Thursday by default) */}
+          {cardPlan.paydaySchedule.length > 0 && (
+            <div className="rounded-xl border border-[#e4e1da] bg-white p-5">
+              <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-[#171614]">
+                    Weekly Payday Card Payment Schedule — {cardPlan.monthLabel}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-[#6d6a64]">
+                    Which card to pay and how much every payday after covering each week&apos;s minimums and scheduled expenses.
+                  </p>
+                </div>
+                <span className="rounded-full bg-[#eef5f1] px-3 py-1 font-mono text-xs font-semibold text-[#14533c]">
+                  {cardPlan.paydaySchedule.length} Paydays · {fmtCurrency(cardPlan.totalCardBudget)} cards
+                  {cardPlan.personalDebtScheduled > 0
+                    ? ` + ${fmtCurrency(cardPlan.personalDebtScheduled)} personal`
+                    : ""}
+                  /mo
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+                {cardPlan.paydaySchedule.map((wk) => (
+                  <div
+                    key={wk.dateIso}
+                    onClick={() => setSelectedCalDay(wk.day)}
+                    className={`cursor-pointer rounded-xl border p-4 transition-colors ${
+                      activeDayNumber === wk.day
+                        ? "border-[#14533c] bg-[#f4f8f6] ring-1 ring-[#14533c]"
+                        : "border-[#e4e1da] bg-[#faf9f6]/60 hover:bg-[#faf9f6]"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2 border-b border-[#eeebe4] pb-2.5">
+                      <div>
+                        <p className="text-sm font-bold text-[#171614]">{wk.label}</p>
+                        {wk.paycheckInflow > 0 ? (
+                          <p className="font-mono text-[11px] font-medium text-emerald-700 tabular-nums">
+                            +{fmtCurrency(wk.paycheckInflow)} Paycheck
+                          </p>
+                        ) : (
+                          <p className="text-[11px] text-[#8f8c85]">Payday slot</p>
+                        )}
+                      </div>
+                      <div className="text-right font-mono tabular-nums">
+                        <p className="text-[10px] uppercase text-[#8f8c85]">Pay Total</p>
+                        <p className="text-sm font-bold text-[#14533c]">
+                          {fmtCurrencyExact(wk.totalCardPayment + wk.personalDebtPayment)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-3 space-y-2">
+                      {wk.payments.length === 0 && wk.personalDebtPayment === 0 ? (
+                        <p className="text-xs text-[#8f8c85]">
+                          No debt payment scheduled this week.
+                        </p>
+                      ) : (
+                        <>
+                          {wk.payments.map((pmt) => (
+                            <div
+                              key={`${wk.day}-${pmt.cardId}`}
+                              className="rounded-lg border border-[#14533c]/20 bg-white p-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-semibold text-[#171614]">
+                                  {pmt.cardName}{" "}
+                                  <span className="font-mono text-[10px] text-[#8f8c85]">
+                                    ••{pmt.last4}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 font-mono text-xs font-bold text-[#14533c] tabular-nums">
+                                  {fmtCurrencyExact(pmt.amount)}
+                                </span>
+                              </div>
+                              <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-[#6d6a64] tabular-nums">
+                                <span>
+                                  {pmt.minPortion > 0 && pmt.extraPortion > 0
+                                    ? `Min ${fmtCurrency(pmt.minPortion)} + ${fmtCurrency(pmt.extraPortion)}`
+                                    : pmt.minPortion > 0
+                                    ? `Min due (Day ${pmt.dueDay})`
+                                    : `Extra (${cardPlan.strategyUsed})`}
+                                </span>
+                                <span>Bal after: {fmtCurrency(pmt.remainingAfter)}</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPayTarget({
+                                    type: "card",
+                                    id: pmt.cardId,
+                                    name: pmt.cardName,
+                                    balance: pmt.amount + pmt.remainingAfter,
+                                  });
+                                  setPayAmount(String(pmt.amount));
+                                  setPayNote(`Scheduled ${wk.label} payment`);
+                                }}
+                                className="mt-1.5 w-full rounded border border-[#e4e1da] bg-[#faf9f6] py-1 text-[10px] font-medium text-[#171614] hover:bg-[#eef5f1]"
+                              >
+                                Log Pay ({fmtCurrencyExact(pmt.amount)})
+                              </button>
+                            </div>
+                          ))}
+                          {wk.personalDebtPayment > 0 && (
+                            <div className="rounded-lg border border-violet-200 bg-violet-50/70 p-2.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-xs font-semibold text-violet-900">
+                                  Personal Debt Budget
+                                </span>
+                                <span className="shrink-0 font-mono text-xs font-bold text-violet-700 tabular-nums">
+                                  {fmtCurrencyExact(wk.personalDebtPayment)}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 text-[10px] text-violet-700">
+                                Final paycheck month-end allocation
+                              </p>
+                              {firstOwedPersonalDebt && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setPayTarget({
+                                      type: "personal",
+                                      id: firstOwedPersonalDebt.id,
+                                      name: firstOwedPersonalDebt.personName,
+                                      balance: firstOwedPersonalDebt.balance,
+                                    });
+                                    setPayAmount(
+                                      String(
+                                        Math.min(
+                                          wk.personalDebtPayment,
+                                          firstOwedPersonalDebt.balance
+                                        )
+                                      )
+                                    );
+                                    setPayNote(`Month-end personal debt payment (${wk.label})`);
+                                  }}
+                                  className="mt-1.5 w-full rounded border border-violet-200 bg-white py-1 text-[10px] font-medium text-violet-900 hover:bg-violet-100/60"
+                                >
+                                  Log Pay → {firstOwedPersonalDebt.personName}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    <div className="mt-3 border-t border-[#eeebe4] pt-2 text-[11px] text-[#6d6a64]">
+                      <div className="flex items-center justify-between tabular-nums">
+                        <span>Expenses due next:</span>
+                        <span className="font-mono font-medium text-[#171614]">
+                          {wk.expensesTotalBeforeNextPayday > 0
+                            ? `-${fmtCurrency(wk.expensesTotalBeforeNextPayday)}`
+                            : "$0"}
+                        </span>
+                      </div>
+                      {wk.expensesBeforeNextPayday.length > 0 && (
+                        <p className="mt-0.5 truncate text-[10px] text-[#8f8c85]">
+                          {wk.expensesBeforeNextPayday
+                            .map((ex) => `${ex.name} (D${ex.day})`)
+                            .join(", ")}
+                        </p>
+                      )}
+                      <div className="mt-1 flex items-center justify-between tabular-nums">
+                        <span>Min cash until next wk:</span>
+                        <span
+                          className={`font-mono font-semibold ${
+                            wk.cashRisk ? "text-red-600" : "text-[#14533c]"
+                          }`}
+                        >
+                          {fmtCurrency(wk.lowestCashUntilNextPayday)}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Monthly Calendar + Day Detail */}
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
             <div className="rounded-xl border border-[#e4e1da] bg-white p-5 xl:col-span-8">
@@ -695,36 +1032,54 @@ function DebtsContent() {
                     activeCalYear === refDateObj.getFullYear() &&
                     activeCalMonth === refDateObj.getMonth() &&
                     cell.day === refDateObj.getDate();
+                  const isPaydayDow =
+                    paydayWeekday !== null &&
+                    new Date(activeCalYear, activeCalMonth, cell.day).getDay() === paydayWeekday;
                   const isSelected = cell.day === activeDayNumber;
                   return (
                     <button
                       key={cell.day}
                       type="button"
                       onClick={() => setSelectedCalDay(cell.day)}
-                      className={`flex min-h-[90px] flex-col rounded-lg border p-1.5 text-left transition ${
+                      className={`flex min-h-[96px] flex-col rounded-lg border p-1.5 text-left transition ${
                         isSelected
                           ? "border-[#14533c] bg-[#f4f8f6] ring-1 ring-[#14533c]"
+                          : cell.isPastDay
+                          ? "border-[#eeebe4] bg-[#faf9f6] opacity-65 hover:opacity-90"
+                          : isPaydayDow
+                          ? "border-emerald-200 bg-emerald-50/30 hover:bg-emerald-50/60"
                           : "border-[#e4e1da] bg-white hover:bg-[#faf9f6]"
                       }`}
                     >
-                      <div className="flex w-full items-center justify-between">
-                        <span
-                          className={`inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] tabular-nums ${
-                            isToday
-                              ? "bg-[#14533c] font-bold text-white"
-                              : "font-medium text-[#171614]"
-                          }`}
-                        >
-                          {cell.day}
-                        </span>
-                        {(cell.cardDues.length > 0 ||
-                          cell.recommendedPays.length > 0 ||
-                          cell.expenses.length > 0 ||
-                          cell.incomes.length > 0) && (
+                      <div className="flex w-full items-center justify-between gap-1">
+                        <div className="flex items-center gap-1">
                           <span
-                            className={`font-mono text-[9px] tabular-nums ${
-                              cell.projectedCash < 0 ? "text-red-600" : "text-[#8f8c85]"
+                            className={`inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] tabular-nums ${
+                              isToday
+                                ? "bg-[#14533c] font-bold text-white"
+                                : "font-medium text-[#171614]"
                             }`}
+                          >
+                            {cell.day}
+                          </span>
+                          {isPaydayDow && !cell.isPastDay && (
+                            <span className="rounded bg-emerald-100 px-1 py-0.5 text-[8px] font-semibold uppercase text-emerald-800">
+                              Payday
+                            </span>
+                          )}
+                        </div>
+                        {cell.isPastDay ? (
+                          <span className="text-[9px] text-[#a3a098]">Past</span>
+                        ) : (
+                          <span
+                            className={`font-mono text-[10px] font-medium tabular-nums ${
+                              cell.projectedCash < 0
+                                ? "font-bold text-red-600"
+                                : cell.projectedCash < 250
+                                ? "text-amber-700"
+                                : "text-[#4a4843]"
+                            }`}
+                            title={`Available projected bank balance on ${cell.dateIso}: ${fmtCurrencyExact(cell.projectedCash)}`}
                           >
                             {fmtCurrency(cell.projectedCash)}
                           </span>
@@ -741,6 +1096,14 @@ function DebtsContent() {
                             Pay {fmtCurrency(p.recommendedAmount)} · {p.cardName}
                           </div>
                         ))}
+                        {cell.personalDebtPayment > 0 && (
+                          <div
+                            className="truncate rounded bg-violet-700 px-1 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums"
+                            title={`Personal Debt Budget (Final Paycheck): ${fmtCurrencyExact(cell.personalDebtPayment)}`}
+                          >
+                            Personal {fmtCurrency(cell.personalDebtPayment)}
+                          </div>
+                        )}
                         {cell.cardDues.map((d) => (
                           <div
                             key={`due-${d.cardId}`}
@@ -788,7 +1151,9 @@ function DebtsContent() {
                 </div>
                 {selectedDayData && (
                   <div className="text-right font-mono tabular-nums">
-                    <p className="text-[10px] uppercase text-[#8f8c85]">Proj. Liquid Cash</p>
+                    <p className="text-[10px] uppercase text-[#8f8c85]">
+                      {selectedDayData.isPastDay ? "Past Date" : "Proj. Bank Balance"}
+                    </p>
                     <p
                       className={`text-sm font-bold ${
                         selectedDayData.projectedCash < 0
@@ -798,6 +1163,11 @@ function DebtsContent() {
                     >
                       {fmtCurrencyExact(selectedDayData.projectedCash)}
                     </p>
+                    {!selectedDayData.isPastDay && (
+                      <p className="text-[10px] text-[#8f8c85]">
+                        Open: {fmtCurrencyExact(selectedDayData.openingCash)}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -805,14 +1175,55 @@ function DebtsContent() {
               {selectedDayData && (
                 <div className="mt-4 space-y-3 text-xs">
                   {selectedDayData.recommendedPays.length === 0 &&
+                  selectedDayData.personalDebtPayment === 0 &&
                   selectedDayData.cardDues.length === 0 &&
                   selectedDayData.expenses.length === 0 &&
                   selectedDayData.incomes.length === 0 ? (
                     <p className="rounded-lg border border-dashed border-[#e4e1da] p-4 text-center text-[#6d6a64]">
-                      No bills, deposits, or card payments scheduled on Day {selectedDayData.day}.
+                      No bills, deposits, or debt payments scheduled on Day {selectedDayData.day}.
                     </p>
                   ) : (
                     <>
+                      {selectedDayData.personalDebtPayment > 0 && (
+                        <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
+                          <div className="flex items-center justify-between">
+                            <span className="font-semibold text-violet-900">
+                              Personal Debt Budget
+                            </span>
+                            <span className="font-mono font-bold text-violet-700 tabular-nums">
+                              -{fmtCurrencyExact(selectedDayData.personalDebtPayment)}
+                            </span>
+                          </div>
+                          <p className="mt-1 text-[11px] text-violet-700">
+                            Scheduled on final paycheck of the month (starts Jan 2027).
+                          </p>
+                          {firstOwedPersonalDebt && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPayTarget({
+                                  type: "personal",
+                                  id: firstOwedPersonalDebt.id,
+                                  name: firstOwedPersonalDebt.personName,
+                                  balance: firstOwedPersonalDebt.balance,
+                                });
+                                setPayAmount(
+                                  String(
+                                    Math.min(
+                                      selectedDayData.personalDebtPayment,
+                                      firstOwedPersonalDebt.balance
+                                    )
+                                  )
+                                );
+                                setPayNote(`Month-end personal debt payment (${selectedDayData.dateIso})`);
+                              }}
+                              className="mt-2 rounded border border-violet-200 bg-white px-2.5 py-1 text-[11px] font-medium text-violet-900 hover:bg-violet-100/60"
+                            >
+                              Log Payment ({firstOwedPersonalDebt.personName})
+                            </button>
+                          )}
+                        </div>
+                      )}
                       {selectedDayData.recommendedPays.map((p) => (
                         <div
                           key={`sel-pay-${p.cardId}`}
@@ -827,6 +1238,21 @@ function DebtsContent() {
                             </span>
                           </div>
                           <p className="mt-1 text-[11px] text-[#355346]">{p.reason}</p>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPayTarget({
+                                type: "card",
+                                id: p.cardId,
+                                name: p.cardName,
+                                balance: p.balance,
+                              });
+                              setPayAmount(String(p.recommendedAmount));
+                            }}
+                            className="mt-2 rounded border border-[#14533c]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#14533c] hover:bg-[#f4f8f6]"
+                          >
+                            Log Payment
+                          </button>
                         </div>
                       ))}
 

@@ -1,4 +1,5 @@
 import { inferCategoryFromMerchant } from "./categories.ts";
+import { isExplicitSelfTransferSignal } from "./cashflow-separation.ts";
 
 export function fmtCurrency(value: number, decimals = 0): string {
   const abs = Math.abs(value);
@@ -26,7 +27,7 @@ export function parseCsvTransactions(
   merchant: string;
   category: string;
   amount: number;
-  type: "expense" | "income" | "payment";
+  type: "expense" | "income" | "payment" | "transfer";
   accountName: string;
   cardId?: number | null;
   accountId?: number | null;
@@ -69,7 +70,7 @@ export function parseCsvTransactions(
     merchant: string;
     category: string;
     amount: number;
-    type: "expense" | "income" | "payment";
+    type: "expense" | "income" | "payment" | "transfer";
     accountName: string;
     cardId?: number | null;
     accountId?: number | null;
@@ -79,20 +80,26 @@ export function parseCsvTransactions(
     const cols = splitCsvLine(lines[i]);
     if (cols.length < 2) continue;
 
-    const rawDate = dateIdx >= 0 ? cols[dateIdx] : new Date().toISOString().slice(0, 10);
+    const rawDate = dateIdx >= 0 ? (cols[dateIdx] ?? "") : new Date().toISOString().slice(0, 10);
     const parsedDate = normalizeDate(rawDate);
     const merchant = (descIdx >= 0 ? cols[descIdx] : cols[1]) || "Imported Transaction";
-    const category = (catIdx >= 0 ? cols[catIdx] : "") || guessCategory(merchant);
-    const rawAmtStr = (amtIdx >= 0 ? cols[amtIdx] : cols[cols.length - 1]).replace(/[$,\s]/g, "");
+    let category = (catIdx >= 0 ? (cols[catIdx] ?? "") : "") || guessCategory(merchant);
+    const rawAmtStr = (amtIdx >= 0 ? (cols[amtIdx] ?? "") : (cols[cols.length - 1] ?? "")).replace(/[$,\s]/g, "");
     const amtNum = Number.parseFloat(rawAmtStr);
     if (Number.isNaN(amtNum) || amtNum === 0) continue;
 
     const lowerMerch = merchant.toLowerCase();
-    let type: "expense" | "income" | "payment" = "expense";
+    let type: "expense" | "income" | "payment" | "transfer" = "expense";
     if (lowerMerch.includes("payroll") || lowerMerch.includes("direct deposit") || lowerMerch.includes("salary")) {
       type = "income";
     } else if (lowerMerch.includes("payment") && lowerMerch.includes("thank you")) {
       type = "payment";
+    } else if (
+      category.trim().toLowerCase() === "transfer" ||
+      (!opts?.cardId && isExplicitSelfTransferSignal({ merchant }))
+    ) {
+      type = "transfer";
+      category = "Transfer";
     }
 
     results.push({

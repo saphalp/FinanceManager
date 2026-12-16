@@ -39,7 +39,10 @@ import {
   hasStaleConnections,
   isConnectionStale,
 } from "../src/lib/sync-utils.ts";
-import { computeOptimalCardPaymentPlan } from "../src/lib/card-payment-planner.ts";
+import {
+  computeOptimalCardPaymentPlan,
+  resolveRentBusinessDayBeforeFifth,
+} from "../src/lib/card-payment-planner.ts";
 import { localIsoDate } from "../src/lib/format.ts";
 import {
   computeSubscriptionsSummary,
@@ -68,7 +71,11 @@ import {
   computeNetWorthSeries,
   computeThirtyDayBillsTimeline,
 } from "../src/lib/forecast-engine.ts";
-import { transactionsToCsv } from "../src/lib/format.ts";
+import { parseCsvTransactions, transactionsToCsv } from "../src/lib/format.ts";
+import {
+  classifyTransactionFlow,
+  reconcileInternalTransfers,
+} from "../src/lib/cashflow-separation.ts";
 import {
   classifyExpenseTransaction,
   predictCategoryFromModel,
@@ -1548,6 +1555,473 @@ describe("card-payment-planner (optimal card payment schedule & calendar)", () =
     assert.ok(day18.cardDues.some((d) => d.cardId === 1));
     const chasePayCell = plan.calendarDays[chase.recommendedPayDay - 1];
     assert.ok(chasePayCell.recommendedPays.some((p) => p.cardId === 1 && p.recommendedAmount === 560));
+
+    // Thursday Payday Schedule (weekday = 4): schedules every Thursday in Dec 2026 [3, 10, 17, 24, 31]
+    const weeklyState: FinanceState = {
+      ...state,
+      taxSettings: { ...state.taxSettings, payFrequency: "weekly" },
+    };
+    const thuPlan = computeOptimalCardPaymentPlan(
+      weeklyState,
+      1500,
+      "avalanche",
+      2026,
+      11,
+      refDate,
+      { paydayWeekday: 4 }
+    );
+    assert.equal(thuPlan.paydayWeekday, 4);
+    assert.deepEqual(
+      thuPlan.paydaySchedule.map((w) => w.day),
+      [3, 10, 17, 24, 31]
+    );
+    assert.equal(thuPlan.totalScheduledExpenses, 2350); // Rent 1800 + Utilities 200 + Auto 350
+
+    // Every Thursday carries card payment instructions & total across Thursdays equals $1,500 budget
+    const totalAcrossThursdays = thuPlan.paydaySchedule.reduce(
+      (s, w) => s + w.totalCardPayment,
+      0
+    );
+    assert.equal(Math.round(totalAcrossThursdays * 100) / 100, 1500);
+    assert.ok(thuPlan.paydaySchedule.every((w) => w.payments.length > 0 && w.totalCardPayment > 0));
+
+    // Calendar cells on every Thursday match paydaySchedule payments and show paycheck inflows
+    for (const wk of thuPlan.paydaySchedule) {
+      const cell = thuPlan.calendarDays[wk.day - 1];
+      assert.ok(cell.incomes.length > 0);
+      assert.equal(cell.recommendedPays.length, wk.payments.length);
+    }
+
+    // Expenses due between Thu Dec 10 and Thu Dec 17 include Utilities (D15) and Auto (D16)
+    const dec10Wk = thuPlan.paydaySchedule.find((w) => w.day === 10)!;
+    assert.equal(dec10Wk.expensesTotalBeforeNextPayday, 550);
+
+    // Minimums for each card are covered on or before their due dates
+    const chaseMinCovered = thuPlan.paydaySchedule
+      .filter((w) => w.day <= 18)
+      .reduce((s, w) => s + (w.payments.find((p) => p.cardId === 1)?.minPortion ?? 0), 0);
+    const capMinCovered = thuPlan.paydaySchedule
+      .filter((w) => w.day <= 24)
+      .reduce((s, w) => s + (w.payments.find((p) => p.cardId === 2)?.minPortion ?? 0), 0);
+    assert.equal(chaseMinCovered, 60);
+    assert.equal(capMinCovered, 40);
+
+    // Extra cascades to Card 2 mid-month once Card 1 hits $0 remaining balance
+    const cascadeState: FinanceState = {
+      ...weeklyState,
+      creditCards: [
+        { ...state.creditCards[0], balance: 500, minPayment: 35, dueDay: 12 },
+        { ...state.creditCards[1], balance: 2000, minPayment: 60, dueDay: 25 },
+      ],
+    };
+    const cascadePlan = computeOptimalCardPaymentPlan(
+      cascadeState,
+      1200,
+      "avalanche",
+      2026,
+      11,
+      refDate,
+      { paydayWeekday: 4 }
+    );
+    const card1Paid = cascadePlan.cardPayments.find((p) => p.cardId === 1)!.recommendedAmount;
+    const card2Paid = cascadePlan.cardPayments.find((p) => p.cardId === 2)!.recommendedAmount;
+    assert.equal(card1Paid, 500);
+    assert.equal(card2Paid, 700);
+  });
+
+  it("tracks daily projected bank balance from Dec 16 with $1,400 Thursday paychecks and keeps rent on a weekday before the 5th", () => {
+    const dec16Ref = new Date(2026, 11, 16); // Dec 16, 2026
+    const state: FinanceState = {
+      taxSettings: {
+        id: 1,
+        grossAnnual: 100000,
+        stateCode: "LA",
+        filingStatus: "single",
+        preTax401kPct: 0,
+        preTaxHsaAnnual: 0,
+        preTaxHealthMonthly: 0,
+        payFrequency: "weekly",
+        monthlyExtraDebtBudget: 1400,
+        updatedAt: "",
+      },
+      paycheck: {
+        grossAnnual: 100000,
+        preTax401kAnnual: 0,
+        preTaxHsaAnnual: 0,
+        preTaxHealthAnnual: 0,
+        totalPreTaxAnnual: 0,
+        federalStandardDeduction: 16100,
+        federalTaxableIncome: 83900,
+        federalTaxAnnual: 13170,
+        federalBrackets: [],
+        laStandardDeduction: 12875,
+        laTaxableIncome: 87125,
+        laTaxAnnual: 2613.75,
+        socialSecurityAnnual: 6200,
+        medicareAnnual: 1450,
+        ficaAnnual: 7650,
+        totalTaxAnnual: 23433.75,
+        netAnnual: 72800,
+        netMonthly: 6066.67,
+        netBiweekly: 2800,
+        netWeekly: 1400,
+        grossMonthly: 8333.33,
+        grossBiweekly: 3846.15,
+        grossWeekly: 1923.08,
+        effectiveTaxRatePct: 23.43,
+        marginalFederalRatePct: 22,
+      },
+      creditCards: [
+        {
+          id: 1,
+          name: "Chase Sapphire",
+          issuer: "Chase",
+          last4: "4821",
+          balance: 2500,
+          creditLimit: 10000,
+          apr: 24.99,
+          minPayment: 80,
+          dueDay: 22,
+          statementDay: 25,
+          rewards: { groceries: 1, dining: 3, gas: 1, travel: 3, streaming: 3, online: 1, other: 1 },
+          color: "#14533c",
+          connectionStatus: "plaid",
+          lastSyncedAt: null,
+          notes: "",
+        },
+      ],
+      autoLoan: {
+        id: 1,
+        lender: "Ally",
+        vehicleName: "Civic",
+        originalAmount: 18000,
+        currentBalance: 8000,
+        apr: 5.5,
+        monthlyPayment: 350,
+        dueDay: 20,
+        termMonths: 60,
+        remainingMonths: 24,
+        estimatedVehicleValue: 16000,
+      },
+      personalDebts: [],
+      debtPaymentLogs: [],
+      bankAccounts: [
+        {
+          id: 1,
+          name: "Checking",
+          institution: "Chase",
+          accountType: "checking",
+          last4: "3319",
+          balance: 2000,
+          apy: 0,
+          isLiquid: true,
+          connectionStatus: "plaid",
+          lastSyncedAt: null,
+        },
+      ],
+      transactions: [],
+      budgets: [
+        { id: 1, category: "Rent & Housing", monthlyLimit: 1500, isEssential: true, spendCategory: "other", dueDay: 1 },
+        { id: 2, category: "Utilities, Phone & Internet", monthlyLimit: 200, isEssential: true, spendCategory: "streaming", dueDay: 18 },
+      ],
+      goals: [],
+      snapshots: [],
+      connections: [],
+      categoryRules: [],
+    };
+
+    // Dec 2026 starting Dec 16: only Thursdays Dec 17, 24, 31 are active ($1,400 each = $4,200)
+    const decPlan = computeOptimalCardPaymentPlan(
+      state,
+      1500,
+      "avalanche",
+      2026,
+      11,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+      }
+    );
+    assert.deepEqual(
+      decPlan.paydaySchedule.map((w) => w.day),
+      [17, 24, 31]
+    );
+    assert.equal(decPlan.startingCash, 2000);
+    assert.equal(decPlan.projectedIncomeTotal, 4200); // 3 * $1,400
+    assert.equal(decPlan.upcomingExpensesTotal, 550); // Utilities $200 (D18) + Auto $350 (D20); Rent (D1) already passed
+    assert.equal(decPlan.endingCash, 4150); // 2000 + 4200 - 550 - 1500
+    assert.equal(decPlan.calendarDays[14].isPastDay, true); // Dec 15 is past
+    assert.equal(decPlan.calendarDays[15].isPastDay, false); // Dec 16 is active
+    assert.equal(decPlan.calendarDays[15].projectedCash, 2000); // Dec 16 opening/closing $2,000
+    assert.equal(decPlan.calendarDays[16].openingCash, 2000); // Dec 17 opens at $2,000
+
+    // Jan 2027 carries forward Dec 31 endingCash ($4,150) and applies $1,400 across all 4 Thursdays
+    const janPlan = computeOptimalCardPaymentPlan(
+      state,
+      1500,
+      "avalanche",
+      2027,
+      0,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+      }
+    );
+    assert.equal(janPlan.startingCash, 4150);
+    assert.equal(janPlan.projectedIncomeTotal, 5600); // 4 Thursdays in Jan 2027: 7, 14, 21, 28
+    assert.equal(janPlan.upcomingExpensesTotal, 2050); // Rent 1500 + Utilities 200 + Auto 350
+    assert.equal(janPlan.endingCash, 6200); // 4150 + 5600 - 2050 - 1500
+
+    // Rent never falls on Saturday or Sunday and is always strictly before the 5th (Days 1..4)
+    // May 2027: May 1 = Sat, May 2 = Sun -> May 3 (Mon)
+    const mayPlan = computeOptimalCardPaymentPlan(
+      state,
+      1500,
+      "avalanche",
+      2027,
+      4,
+      dec16Ref,
+      { paydayWeekday: 4, weeklyPaycheckAmount: 1400, scheduleStartDateIso: "2026-12-16" }
+    );
+    const mayRent = mayPlan.scheduledExpenses.find((e) => e.name === "Rent & Housing")!;
+    assert.equal(mayRent.day, 3);
+    assert.ok(mayRent.day < 5);
+    assert.notEqual(new Date(2027, 4, mayRent.day).getDay(), 0);
+    assert.notEqual(new Date(2027, 4, mayRent.day).getDay(), 6);
+
+    // Exhaustive check of resolveRentBusinessDayBeforeFifth across weekend-1st months & dueDay=5
+    assert.equal(resolveRentBusinessDayBeforeFifth(2026, 7, 1), 3); // Aug 1 2026 = Sat -> Mon Aug 3
+    assert.equal(resolveRentBusinessDayBeforeFifth(2026, 10, 1), 2); // Nov 1 2026 = Sun -> Mon Nov 2
+    assert.equal(resolveRentBusinessDayBeforeFifth(2026, 11, 5), 4); // Dec 5 2026 = Sat -> Fri Dec 4 (<5)
+  });
+
+  it("prevents negative projected bank balance by adjusting card payments and schedules $1,000 personal debt on final paycheck starting Jan 2027", () => {
+    const dec16Ref = new Date(2026, 11, 16);
+    const tightState: FinanceState = {
+      taxSettings: {
+        id: 1,
+        grossAnnual: 95000,
+        stateCode: "MO",
+        filingStatus: "single",
+        preTax401kPct: 0,
+        preTaxHsaAnnual: 0,
+        preTaxHealthMonthly: 0,
+        payFrequency: "weekly",
+        monthlyExtraDebtBudget: 1400,
+        updatedAt: "",
+      },
+      paycheck: {
+        grossAnnual: 95000,
+        preTax401kAnnual: 0,
+        preTaxHsaAnnual: 0,
+        preTaxHealthAnnual: 0,
+        totalPreTaxAnnual: 0,
+        federalStandardDeduction: 16100,
+        federalTaxableIncome: 78900,
+        federalTaxAnnual: 12000,
+        federalBrackets: [],
+        laStandardDeduction: 12875,
+        laTaxableIncome: 82125,
+        laTaxAnnual: 2400,
+        socialSecurityAnnual: 5890,
+        medicareAnnual: 1377.5,
+        ficaAnnual: 7267.5,
+        totalTaxAnnual: 21667.5,
+        netAnnual: 73332.5,
+        netMonthly: 6111.04,
+        netBiweekly: 2820.48,
+        netWeekly: 1400,
+        grossMonthly: 7916.67,
+        grossBiweekly: 3653.85,
+        grossWeekly: 1826.92,
+        effectiveTaxRatePct: 22.8,
+        marginalFederalRatePct: 22,
+      },
+      creditCards: [
+        {
+          id: 1,
+          name: "Sapphire",
+          issuer: "Chase",
+          last4: "4242",
+          balance: 4000,
+          creditLimit: 10000,
+          apr: 24,
+          minPayment: 120,
+          dueDay: 18,
+          statementDay: 22,
+          rewards: { groceries: 1, dining: 3, gas: 1, travel: 3, streaming: 3, online: 1, other: 1 },
+          color: "#111",
+          connectionStatus: "plaid",
+          lastSyncedAt: null,
+          notes: "",
+        },
+        {
+          id: 2,
+          name: "Amex",
+          issuer: "Amex",
+          last4: "1001",
+          balance: 2500,
+          creditLimit: 8000,
+          apr: 19,
+          minPayment: 80,
+          dueDay: 26,
+          statementDay: 28,
+          rewards: { groceries: 3, dining: 3, gas: 1, travel: 1, streaming: 1, online: 1, other: 1 },
+          color: "#222",
+          connectionStatus: "plaid",
+          lastSyncedAt: null,
+          notes: "",
+        },
+      ],
+      autoLoan: {
+        id: 1,
+        lender: "Chase Auto",
+        vehicleName: "Civic",
+        currentBalance: 12000,
+        originalAmount: 18000,
+        apr: 5,
+        monthlyPayment: 400,
+        dueDay: 22,
+        termMonths: 60,
+        remainingMonths: 36,
+        estimatedVehicleValue: 16000,
+      },
+      personalDebts: [
+        {
+          id: 1,
+          personName: "Friend",
+          direction: "owed_by_me",
+          balance: 5000,
+          originalAmount: 5000,
+          dueNote: "Loan",
+          priority: 1,
+          notes: "",
+          updatedAt: "2026-12-01",
+        },
+      ],
+      debtPaymentLogs: [],
+      budgets: [
+        { id: 1, category: "Rent & Housing", monthlyLimit: 1500, isEssential: true, spendCategory: "other", dueDay: 1 },
+        { id: 2, category: "Utilities, Phone & Internet", monthlyLimit: 300, isEssential: true, spendCategory: "streaming", dueDay: 19 },
+      ],
+      transactions: [],
+      bankAccounts: [
+        {
+          id: 1,
+          name: "Checking",
+          institution: "Chase",
+          accountType: "checking",
+          balance: 400,
+          last4: "9999",
+          apy: 0,
+          isLiquid: true,
+          connectionStatus: "plaid",
+          lastSyncedAt: null,
+        },
+      ],
+      goals: [],
+      snapshots: [],
+      connections: [],
+      categoryRules: [],
+    };
+
+    // 1) Dec 2026 with huge requested card budget ($6,000): scales down so projectedCash never goes < 0,
+    // and does NOT apply the Jan 2027+ $1,000 personal debt budget yet.
+    const decTight = computeOptimalCardPaymentPlan(
+      tightState,
+      6000,
+      "avalanche",
+      2026,
+      11,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+        preventNegativeCash: true,
+        personalDebtMonthlyBudget: 1000,
+        personalDebtStartYm: "2027-01",
+      }
+    );
+    assert.equal(decTight.personalDebtScheduled, 0);
+    assert.equal(decTight.personalDebtDay, null);
+    assert.ok(decTight.cardBudgetAdjustedBy > 0, "Expected card budget to scale down");
+    assert.equal(
+      Math.round((decTight.requestedCardBudget - decTight.cardBudgetAdjustedBy) * 100) / 100,
+      decTight.totalCardBudget
+    );
+    const activeDecDays = decTight.calendarDays.filter((c) => !c.isPastDay);
+    assert.ok(
+      activeDecDays.every((c) => c.projectedCash >= 0),
+      `Expected every active Dec day >= 0, got min=${Math.min(...activeDecDays.map((c) => c.projectedCash))}`
+    );
+
+    // 2) Jan 2027: schedules $1,000 personal debt on Jan 28 (final Thursday of Jan 2027)
+    // and scales down requested $4,000 card pay so bank balance stays >= $0 all month.
+    const janTight = computeOptimalCardPaymentPlan(
+      tightState,
+      4000,
+      "avalanche",
+      2027,
+      0,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+        preventNegativeCash: true,
+        personalDebtMonthlyBudget: 1000,
+        personalDebtStartYm: "2027-01",
+      }
+    );
+    assert.equal(janTight.personalDebtPlanned, 1000);
+    assert.equal(janTight.personalDebtScheduled, 1000);
+    assert.equal(janTight.personalDebtDay, 28); // Thursdays in Jan 2027: 7, 14, 21, 28
+    assert.equal(janTight.calendarDays[27].personalDebtPayment, 1000);
+    assert.equal(janTight.paydaySchedule.find((w) => w.day === 28)?.personalDebtPayment, 1000);
+    assert.equal(janTight.paydaySchedule.find((w) => w.day === 7)?.personalDebtPayment, 0);
+    assert.ok(janTight.cardBudgetAdjustedBy > 0);
+    assert.ok(
+      janTight.calendarDays.filter((c) => !c.isPastDay).every((c) => c.projectedCash >= 0),
+      `Expected Jan projected cash never negative, min=${janTight.minProjectedCash}`
+    );
+
+    // Verify cash conservation in Jan 2027: startingCash + paychecks - expenses - cards - personalDebt === endingCash
+    const expectedJanEnd =
+      Math.round(
+        (janTight.startingCash +
+          janTight.projectedIncomeTotal -
+          janTight.upcomingExpensesTotal -
+          janTight.totalCardBudget -
+          janTight.personalDebtScheduled) *
+          100
+      ) / 100;
+    assert.equal(janTight.endingCash, expectedJanEnd);
+
+    // 3) Feb 2027: final Thursday is Feb 25
+    const febTight = computeOptimalCardPaymentPlan(
+      tightState,
+      2000,
+      "avalanche",
+      2027,
+      1,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+        preventNegativeCash: true,
+        personalDebtMonthlyBudget: 1000,
+        personalDebtStartYm: "2027-01",
+      }
+    );
+    assert.equal(febTight.personalDebtDay, 25); // Thursdays in Feb 2027: 4, 11, 18, 25
+    assert.equal(febTight.personalDebtScheduled, 1000);
+    assert.ok(febTight.minProjectedCash >= 0);
   });
 });
 
@@ -2359,5 +2833,396 @@ describe("transaction polling deduplication", () => {
       ]
     );
     assert.deepEqual(superseded, [101]);
+  });
+});
+
+describe("cashflow-separation (income / expense / transfer engine)", () => {
+  const multiAccountBanks = [
+    {
+      id: 1,
+      name: "Chase Total Checking",
+      institution: "Chase",
+      accountType: "checking" as const,
+      last4: "3319",
+      balance: 4000,
+      apy: 0.01,
+      isLiquid: true,
+      connectionStatus: "plaid" as const,
+      lastSyncedAt: null,
+    },
+    {
+      id: 2,
+      name: "SoFi Checking",
+      institution: "SoFi",
+      accountType: "checking" as const,
+      last4: "4420",
+      balance: 1500,
+      apy: 0.5,
+      isLiquid: true,
+      connectionStatus: "plaid" as const,
+      lastSyncedAt: null,
+    },
+    {
+      id: 3,
+      name: "Ally High-Yield Savings",
+      institution: "Ally",
+      accountType: "savings" as const,
+      last4: "8810",
+      balance: 8000,
+      apy: 4.1,
+      isLiquid: true,
+      connectionStatus: "plaid" as const,
+      lastSyncedAt: null,
+    },
+  ];
+
+  const multiAccountCards: CreditCard[] = [
+    {
+      id: 1,
+      name: "Chase Sapphire Preferred",
+      issuer: "Chase",
+      last4: "4821",
+      balance: 450,
+      creditLimit: 10000,
+      apr: 22.99,
+      minPayment: 50,
+      dueDay: 20,
+      statementDay: 25,
+      rewards: { groceries: 1, dining: 3, gas: 1, travel: 3, streaming: 3, online: 1, other: 1 },
+      color: "#0369a1",
+      connectionStatus: "plaid",
+      lastSyncedAt: null,
+      notes: "",
+    },
+  ];
+
+  const makeState = (transactions: Transaction[]): FinanceState => ({
+    taxSettings: {
+      id: 1,
+      grossAnnual: 90000,
+      stateCode: "LA",
+      filingStatus: "single",
+      preTax401kPct: 0,
+      preTaxHsaAnnual: 0,
+      preTaxHealthMonthly: 0,
+      payFrequency: "biweekly",
+      monthlyExtraDebtBudget: 500,
+      updatedAt: "2026-12-01",
+    },
+    paycheck: {
+      grossAnnual: 90000,
+      preTax401kAnnual: 0,
+      preTaxHsaAnnual: 0,
+      preTaxHealthAnnual: 0,
+      totalPreTaxAnnual: 0,
+      federalStandardDeduction: 14600,
+      federalTaxableIncome: 75400,
+      federalTaxAnnual: 11000,
+      federalBrackets: [],
+      laStandardDeduction: 0,
+      laTaxableIncome: 0,
+      laTaxAnnual: 2500,
+      socialSecurityAnnual: 5580,
+      medicareAnnual: 1305,
+      ficaAnnual: 6885,
+      totalTaxAnnual: 20385,
+      netAnnual: 69615,
+      netMonthly: 5801,
+      netBiweekly: 2677,
+      netWeekly: 1338,
+      grossMonthly: 7500,
+      grossBiweekly: 3461,
+      grossWeekly: 1730,
+      effectiveTaxRatePct: 22.6,
+      marginalFederalRatePct: 22,
+    },
+    creditCards: multiAccountCards,
+    autoLoan: {
+      id: 1,
+      lender: "Ally",
+      vehicleName: "Car",
+      originalAmount: 20000,
+      currentBalance: 0,
+      apr: 5,
+      monthlyPayment: 0,
+      dueDay: 15,
+      termMonths: 60,
+      remainingMonths: 0,
+      estimatedVehicleValue: 18000,
+    },
+    personalDebts: [],
+    debtPaymentLogs: [],
+    bankAccounts: multiAccountBanks,
+    transactions,
+    budgets: [
+      { id: 1, category: "Groceries & Household", monthlyLimit: 500, isEssential: true, spendCategory: "groceries", rollover: false },
+      { id: 2, category: "Gas & Auto Insurance", monthlyLimit: 200, isEssential: true, spendCategory: "gas", rollover: false },
+      { id: 3, category: "Rent & Housing", monthlyLimit: 1500, isEssential: true, spendCategory: "other", rollover: false },
+    ],
+    goals: [],
+    snapshots: [],
+    connections: [],
+    categoryRules: [],
+  });
+
+  it("Scenario 1: separates transfers across 2 checking + 1 savings accounts (same-day and 2-day ACH lag) from Money In / Money Out", () => {
+    const refDate = new Date(2026, 11, 16);
+    const bounds = resolveTimeRangeBounds({ preset: "this_month", customStart: "", customEnd: "" }, refDate);
+
+    const txs: Transaction[] = [
+      // Real payroll deposit
+      { id: 1, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-01", merchant: "ACME CORP PAYROLL", category: "Income", amount: 3500, type: "income", notes: "Synced" },
+      // Checking 1 -> Ally Savings ($1,200, 2-day ACH lag, generic bank descriptions)
+      { id: 2, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-02", merchant: "ALLY BANK ACH DEBIT", category: "Uncategorized", amount: 1200, type: "expense", notes: "Synced" },
+      { id: 3, accountId: 3, cardId: null, accountName: "Ally High-Yield Savings", date: "2026-12-04", merchant: "CHASE EXT", category: "Income", amount: 1200, type: "income", notes: "Synced" },
+      // Checking 1 -> Checking 2 ($600, same day)
+      { id: 4, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-05", merchant: "ONLINE TRANSFER", category: "Uncategorized", amount: 600, type: "expense", notes: "Synced" },
+      { id: 5, accountId: 2, cardId: null, accountName: "SoFi Checking", date: "2026-12-05", merchant: "ACH DEPOSIT", category: "Income", amount: 600, type: "income", notes: "Synced" },
+      // Savings -> Checking 2 ($300, 2-day lag)
+      { id: 6, accountId: 3, cardId: null, accountName: "Ally High-Yield Savings", date: "2026-12-10", merchant: "TRANSFER TO SOFI", category: "Uncategorized", amount: 300, type: "expense", notes: "Synced" },
+      { id: 7, accountId: 2, cardId: null, accountName: "SoFi Checking", date: "2026-12-12", merchant: "DEPOSIT", category: "Income", amount: 300, type: "income", notes: "Synced" },
+      // Real spending: $120 groceries on card, $60 gas on checking 1, $120 card payoff
+      { id: 8, accountId: null, cardId: 1, accountName: "Chase Sapphire Preferred", date: "2026-12-06", merchant: "Rouses Market", category: "Groceries & Household", amount: 120, type: "expense", notes: "Synced" },
+      { id: 9, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-07", merchant: "Shell Fuel", category: "Gas & Auto Insurance", amount: 60, type: "expense", notes: "Synced" },
+      { id: 10, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-09", merchant: "CHASE CREDIT CRD AUTOPAY", category: "Credit Card Payment", amount: 120, type: "payment", notes: "Synced" },
+    ];
+
+    const state = makeState(txs);
+    const reconciled = reconcileInternalTransfers(txs, multiAccountBanks, multiAccountCards);
+
+    // All 6 transfer legs (IDs 2..7) promoted to transfer
+    for (const id of [2, 3, 4, 5, 6, 7]) {
+      const row = reconciled.reconciledTransactions.find((t) => t.id === id);
+      assert.equal(row?.type, "transfer", `expected tx ${id} to be transfer`);
+      assert.equal(row?.category, "Transfer");
+    }
+
+    const summary = computeThisMonthSummary(state, bounds, refDate);
+    assert.equal(summary.moneyIn, 3500);
+    assert.equal(summary.verifiedIncome, 3500);
+    assert.equal(summary.directDepositTotal, 3500);
+    assert.equal(summary.expenseOut, 180);
+    assert.equal(summary.moneyOut, 180);
+    assert.equal(summary.net, 3320);
+    assert.equal(summary.transfersMoved, 2100);
+
+    // Daily cashflow series also ignores transfers (Dec 2/4/5/10/12 do not spike/dip)
+    const cashFlow = computeMonthlyCashFlowSeries(state, refDate);
+    const dec1 = cashFlow.find((p) => p.date === "2026-12-01");
+    const dec5 = cashFlow.find((p) => p.date === "2026-12-05");
+    const dec7 = cashFlow.find((p) => p.date === "2026-12-07");
+    assert.equal(dec1?.actualNet, 3500);
+    assert.equal(dec5?.actualNet, 3500);
+    assert.equal(dec7?.actualNet, 3320);
+
+    // Spending breakdown excludes all transfers
+    const breakdown = computeSpendingBreakdown(reconciled.reconciledTransactions, bounds);
+    assert.equal(breakdown.totalSpent, 180);
+  });
+
+  it("Scenario 2: pairs P2P self-transfers between own checking accounts while keeping friend Zelle/Venmo out of transfers", () => {
+    const txs: Transaction[] = [
+      // User Zelles themselves $500 from Checking 1 -> Checking 2
+      { id: 1, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-03", merchant: "ZELLE TRANSFER", category: "Uncategorized", amount: 500, type: "expense", notes: "Synced" },
+      { id: 2, accountId: 2, cardId: null, accountName: "SoFi Checking", date: "2026-12-03", merchant: "ZELLE CREDIT", category: "Income", amount: 500, type: "income", notes: "Synced" },
+      // User pays a friend $85 via Zelle (single leg)
+      { id: 3, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-06", merchant: "ZELLE TO JORDAN", category: "IOU Payment", amount: 85, type: "payment", notes: "Synced" },
+      // Distinct named counterparties must NOT pair even if same amount & day
+      { id: 4, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-08", merchant: "ZELLE TO ALEX", category: "Uncategorized", amount: 120, type: "expense", notes: "Synced" },
+      { id: 5, accountId: 2, cardId: null, accountName: "SoFi Checking", date: "2026-12-08", merchant: "VENMO FROM SAM", category: "Income", amount: 120, type: "income", notes: "Synced" },
+    ];
+
+    const res = reconcileInternalTransfers(txs, multiAccountBanks, multiAccountCards);
+    assert.equal(res.reconciledTransactions.find((t) => t.id === 1)?.type, "transfer");
+    assert.equal(res.reconciledTransactions.find((t) => t.id === 2)?.type, "transfer");
+    assert.equal(res.reconciledTransactions.find((t) => t.id === 3)?.type, "payment");
+    assert.equal(res.reconciledTransactions.find((t) => t.id === 4)?.type, "expense");
+    assert.equal(res.reconciledTransactions.find((t) => t.id === 5)?.type, "income");
+  });
+
+  it("Scenario 3: performs 1-to-1 date-proximity pairing when multiple transfers share the same amount", () => {
+    const txs: Transaction[] = [
+      { id: 1, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-01", merchant: "ACH DEBIT", category: "Uncategorized", amount: 250, type: "expense", notes: "Synced" },
+      { id: 2, accountId: 3, cardId: null, accountName: "Ally High-Yield Savings", date: "2026-12-02", merchant: "ACH CREDIT", category: "Income", amount: 250, type: "income", notes: "Synced" },
+      { id: 3, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-04", merchant: "ACH DEBIT", category: "Uncategorized", amount: 250, type: "expense", notes: "Synced" },
+      { id: 4, accountId: 3, cardId: null, accountName: "Ally High-Yield Savings", date: "2026-12-05", merchant: "ACH CREDIT", category: "Income", amount: 250, type: "income", notes: "Synced" },
+    ];
+
+    const res = reconcileInternalTransfers(txs, multiAccountBanks, multiAccountCards);
+    assert.equal(res.pairs.length, 2);
+    assert.deepEqual(
+      res.pairs.map((p) => [p.outflowId, p.inflowId]).sort((a, b) => a[0] - b[0]),
+      [
+        [1, 2],
+        [3, 4],
+      ]
+    );
+  });
+
+  it("Scenario 4: prevents false positives on same-amount Rent vs Payroll and Savings Interest Earned", () => {
+    const refDate = new Date(2026, 11, 16);
+    const bounds = resolveTimeRangeBounds({ preset: "this_month", customStart: "", customEnd: "" }, refDate);
+    const txs: Transaction[] = [
+      { id: 1, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-01", merchant: "Louisiana Apartments LLC", category: "Rent & Housing", amount: 1450, type: "expense", notes: "Synced" },
+      { id: 2, accountId: 2, cardId: null, accountName: "SoFi Checking", date: "2026-12-02", merchant: "Employer Direct Deposit", category: "Income", amount: 1450, type: "income", notes: "Synced" },
+      { id: 3, accountId: 3, cardId: null, accountName: "Ally High-Yield Savings", date: "2026-12-15", merchant: "ALLY INTEREST PAYMENT", category: "Income", amount: 45.2, type: "income", notes: "Synced" },
+    ];
+
+    const state = makeState(txs);
+    const res = reconcileInternalTransfers(txs, multiAccountBanks, multiAccountCards);
+    assert.equal(res.pairs.length, 0);
+    assert.equal(res.updates.length, 0);
+
+    const summary = computeThisMonthSummary(state, bounds, refDate);
+    assert.equal(summary.moneyIn, 1495.2);
+    assert.equal(summary.moneyOut, 1450);
+  });
+
+  it("Scenario 5: classifies Plaid PFC categories, brokerage transfers, ATM withdrawals, and own-account references", () => {
+    const ownAccounts = multiAccountBanks.map((b) => ({
+      id: b.id,
+      name: b.name,
+      institution: b.institution,
+      last4: b.last4,
+      accountType: b.accountType,
+    }));
+
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "ONLINE TRANSFER TO SAV",
+        amount: 500,
+        direction: "outflow",
+        isCardAccount: false,
+        pfcPrimary: "TRANSFER_OUT",
+        pfcDetailed: "TRANSFER_OUT_ACCOUNT_TRANSFER",
+        ownAccounts,
+      }).type,
+      "transfer"
+    );
+
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "FIDELITY BROKERAGE ACH",
+        amount: 400,
+        direction: "outflow",
+        isCardAccount: false,
+        pfcPrimary: "TRANSFER_OUT",
+        pfcDetailed: "TRANSFER_OUT_INVESTMENT_AND_RETIREMENT_FUNDS",
+        ownAccounts,
+      }).type,
+      "transfer"
+    );
+
+    // Mentions another own account institution/last4 ("SoFi" / "4420")
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "SOFI MONEY ACH 4420",
+        amount: 350,
+        direction: "outflow",
+        isCardAccount: false,
+        ownAccounts,
+        currentAccountId: 1,
+        currentAccountName: "Chase Total Checking",
+      }).type,
+      "transfer"
+    );
+
+    // Payroll & Interest stay income
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "GUSTO PAYROLL",
+        amount: 2400,
+        direction: "inflow",
+        isCardAccount: false,
+        pfcPrimary: "INCOME",
+        pfcDetailed: "INCOME_WAGES",
+        ownAccounts,
+      }).type,
+      "income"
+    );
+
+    // ATM cash withdrawal stays expense (not hidden as internal transfer)
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "CHASE ATM WITHDRAWAL",
+        amount: 100,
+        direction: "outflow",
+        isCardAccount: false,
+        pfcPrimary: "TRANSFER_OUT",
+        pfcDetailed: "TRANSFER_OUT_WITHDRAWAL",
+        ownAccounts,
+        currentAccountId: 1,
+        currentAccountName: "Chase Total Checking",
+      }).type,
+      "expense"
+    );
+
+    // Single-leg Venmo payment stays expense
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "VENMO PAYMENT",
+        amount: 45,
+        direction: "outflow",
+        isCardAccount: false,
+        pfcPrimary: "TRANSFER_OUT",
+        pfcDetailed: "TRANSFER_OUT_OTHER_TRANSFER",
+        ownAccounts,
+      }).type,
+      "expense"
+    );
+
+    // Credit card payment & refund
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "CHASE CREDIT CRD AUTOPAY",
+        amount: 300,
+        direction: "outflow",
+        isCardAccount: false,
+        pfcPrimary: "LOAN_PAYMENTS",
+        pfcDetailed: "LOAN_PAYMENTS_CREDIT_CARD_PAYMENT",
+        ownAccounts,
+      }).type,
+      "payment"
+    );
+
+    assert.equal(
+      classifyTransactionFlow({
+        merchant: "AMAZON MKTPLACE RETURN",
+        amount: 49.99,
+        direction: "inflow",
+        isCardAccount: true,
+        ownAccounts,
+      }).type,
+      "payment"
+    );
+  });
+
+  it("Scenario 6: respects explicit 'User categorized' overrides and split transactions", () => {
+    const txs: Transaction[] = [
+      { id: 1, accountId: 1, cardId: null, accountName: "Chase Total Checking", date: "2026-12-03", merchant: "ONLINE TRANSFER", category: "Shopping & Personal", amount: 200, type: "expense", notes: "User categorized" },
+      { id: 2, accountId: 2, cardId: null, accountName: "SoFi Checking", date: "2026-12-03", merchant: "ACH DEPOSIT", category: "Income", amount: 200, type: "income", notes: "User categorized" },
+    ];
+    const res = reconcileInternalTransfers(txs, multiAccountBanks, multiAccountCards);
+    assert.equal(res.updates.length, 0);
+    assert.equal(res.reconciledTransactions[0].type, "expense");
+    assert.equal(res.reconciledTransactions[1].type, "income");
+  });
+
+  it("Scenario 7: detects transfers in CSV imports without leaking into expenses", () => {
+    const csv = [
+      "Date,Description,Category,Amount",
+      "2026-12-01,EMPLOYER PAYROLL DIRECT DEPOSIT,,3000.00",
+      "2026-12-02,ONLINE TRANSFER TO SAVINGS,,-1000.00",
+      "2026-12-03,ROUSES MARKET,Groceries & Household,-85.40",
+      "2026-12-04,PAYMENT THANK YOU,,-200.00",
+    ].join("\n");
+
+    const parsed = parseCsvTransactions(csv, "Chase Total Checking", { accountId: 1 });
+    assert.equal(parsed.length, 4);
+    assert.equal(parsed[0].type, "income");
+    assert.equal(parsed[1].type, "transfer");
+    assert.equal(parsed[1].category, "Transfer");
+    assert.equal(parsed[2].type, "expense");
+    assert.equal(parsed[3].type, "payment");
   });
 });

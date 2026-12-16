@@ -39,10 +39,11 @@ function TransactionsContent() {
   const initialCategory = searchParams.get("category") ?? "all";
   const initialMerchant = searchParams.get("merchant") ?? "";
   const initialTypeParam = searchParams.get("type");
-  const initialType:"all" | "expense" | "income" | "payment" =
+  const initialType:"all" | "expense" | "income" | "payment" | "transfer" =
     initialTypeParam === "expense" ||
     initialTypeParam === "income" ||
-    initialTypeParam === "payment"
+    initialTypeParam === "payment" ||
+    initialTypeParam === "transfer"
       ? initialTypeParam
       : "all";
   const dateParam = searchParams.get("date");
@@ -63,7 +64,7 @@ function TransactionsContent() {
   const [merchantQuery, setMerchantQuery] = useState(initialMerchant);
   const [accountFilter, setAccountFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState(initialCategory);
-  const [typeFilter, setTypeFilter] = useState<"all" | "expense" | "income" | "payment">(
+  const [typeFilter, setTypeFilter] = useState<"all" | "expense" | "income" | "payment" | "transfer">(
     initialType
   );
   const [dateFilter, setDateFilter] = useState(dateParam ?? "");
@@ -232,7 +233,7 @@ function TransactionsContent() {
         })
       : null;
 
-    const isUncat = !allCategories.includes(tx.category);
+    const isUncat = !allCategories.includes(tx.category) && tx.category !== "Transfer" && tx.category !== "Income";
     if (pred && pred.hasMerchantMatch && pred.confidence >= 0.35 && allCategories.includes(pred.category)) {
       setModelSuggestion({
         category: pred.category,
@@ -242,7 +243,11 @@ function TransactionsContent() {
       setSelectedCategory(isUncat ? pred.category : tx.category);
     } else {
       setModelSuggestion(null);
-      setSelectedCategory(allCategories.includes(tx.category) ? tx.category : (allCategories[0] ?? ""));
+      setSelectedCategory(
+        allCategories.includes(tx.category) || tx.category === "Transfer" || tx.category === "Income"
+          ? tx.category
+          : (allCategories[0] ?? "Transfer")
+      );
     }
   };
 
@@ -781,7 +786,7 @@ function TransactionsContent() {
           <select
             value={typeFilter}
             onChange={(e) => {
-              setTypeFilter(e.target.value as "all" | "expense" | "income" | "payment");
+              setTypeFilter(e.target.value as "all" | "expense" | "income" | "payment" | "transfer");
               setPage(1);
             }}
             className="rounded-lg border border-[#dedad1] bg-white px-2.5 py-1.5 text-xs"
@@ -790,6 +795,7 @@ function TransactionsContent() {
             <option value="expense">Expenses</option>
             <option value="income">Income</option>
             <option value="payment">Payments</option>
+            <option value="transfer">Transfers</option>
           </select>
 
           <div className="flex items-center gap-1.5">
@@ -902,6 +908,8 @@ function TransactionsContent() {
                           className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium transition-colors ${
                             isUncat
                               ? "border-red-200 bg-red-50 text-red-700 hover:bg-red-100"
+                              : tx.type === "transfer"
+                              ? "border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200"
                               : "border-[#e4e1da] bg-[#faf9f6] text-[#4a4843] hover:bg-[#f2efe8]"
                           }`}
                           title="Click to recategorize or save rule"
@@ -913,10 +921,12 @@ function TransactionsContent() {
                         className={`py-2.5 text-right font-mono font-semibold tabular-nums ${
                           tx.type === "income"
                             ? "text-emerald-600"
+                            : tx.type === "transfer"
+                            ? "text-slate-500"
                             : "text-[#171614]"
                         }`}
                       >
-                        {tx.type === "income" ? "+" : "-"}
+                        {tx.type === "income" ? "+" : tx.type === "transfer" ? "↔ " : "-"}
                         {fmtCurrencyExact(tx.amount)}
                       </td>
                       <td className="py-2.5 pl-3 text-right">
@@ -1058,6 +1068,12 @@ function TransactionsContent() {
                       {c}
                     </option>
                   ))}
+                  {!allCategories.includes("Transfer") && (
+                    <option value="Transfer">Transfer (Internal Move)</option>
+                  )}
+                  {!allCategories.includes("Income") && (
+                    <option value="Income">Income</option>
+                  )}
                 </select>
               </label>
 

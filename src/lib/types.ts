@@ -225,7 +225,7 @@ export interface Transaction {
   merchant: string;
   category: string;
   amount: number;
-  type: "expense" | "income" | "payment";
+  type: "expense" | "income" | "payment" | "transfer";
   notes: string;
   splits?: TransactionSplit[] | null;
 }

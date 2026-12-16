@@ -23,7 +23,7 @@ export interface TransactionFilters {
   accountId?: number | null;
   cardId?: number | null;
   category?: string;
-  type?: "all" | "expense" | "income" | "payment";
+  type?: "all" | "expense" | "income" | "payment" | "transfer";
   minAmount?: number | null;
   maxAmount?: number | null;
   merchantQuery?: string;

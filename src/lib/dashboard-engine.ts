@@ -1,5 +1,6 @@
 import type { FinanceState, Transaction } from "./types.ts";
-import { isPaymentCategory, normalizeLegacyCategory } from "./categories.ts";
+import { isPaymentCategory, isTransferCategory, normalizeLegacyCategory } from "./categories.ts";
+import { reconcileInternalTransfers } from "./cashflow-separation.ts";
 import {
   computeSpendingBreakdown,
   getEffectiveSplits,
@@ -22,6 +23,7 @@ export interface ThisMonthSummary {
   cardPaymentsPaid: number;
   iouPaymentsPaid: number;
   nonCardDebtPaymentsPaid: number;
+  transfersMoved: number;
   net: number;
   totalMinimumDebtPayments: number;
   remainingDebtMinimums: number;
@@ -234,11 +236,20 @@ export function computeThisMonthSummary(
     bounds ??
     resolveTimeRangeBounds({ preset: "this_month", customStart: "", customEnd: "" }, referenceDate);
 
-  const recurringIncomeKeys = getRecurringIncomeKeys(state.transactions);
+  const reconciled = reconcileInternalTransfers(
+    state.transactions,
+    state.bankAccounts,
+    state.creditCards
+  );
+  const txs = reconciled.reconciledTransactions;
+  const pairedOutflowIds = new Set(reconciled.pairs.map((p) => p.outflowId));
+  const pairedInflowIds = new Set(reconciled.pairs.map((p) => p.inflowId));
+
+  const recurringIncomeKeys = getRecurringIncomeKeys(txs);
 
   const cardIds = new Set(state.creditCards.map((c) => c.id));
   const cardNames = new Set(state.creditCards.map((c) => c.name.trim().toLowerCase()));
-  const cardPayEvents = state.transactions
+  const cardPayEvents = txs
     .filter(
       (t) =>
         t.type === "payment" &&
@@ -254,12 +265,13 @@ export function computeThisMonthSummary(
   let cardPaymentsPaid = 0;
   let iouPaymentsPaid = 0;
   let nonCardDebtPaymentsPaid = 0;
+  let transfersMoved = 0;
   const seenCardPayKeys: Array<{ date: string; amount: number; fromCard: boolean }> = [];
 
   let lastDirectDepositDate: string | null = null;
   let lastDirectDepositAmount: number | null = null;
 
-  for (const tx of state.transactions) {
+  for (const tx of txs) {
     if (tx.type === "income" && isDirectDepositTransaction(tx, recurringIncomeKeys)) {
       if (!lastDirectDepositDate || tx.date > lastDirectDepositDate) {
         lastDirectDepositDate = tx.date;
@@ -267,6 +279,15 @@ export function computeThisMonthSummary(
       }
     }
     if (tx.date < activeBounds.startDate || tx.date > activeBounds.endDate) continue;
+    if (tx.type === "transfer" || isTransferCategory(tx.category)) {
+      // Count paired transfers once (via outflow leg) and any unpaired single-leg transfer once
+      if (!pairedInflowIds.has(tx.id) || !pairedOutflowIds.has(tx.id)) {
+        if (!pairedInflowIds.has(tx.id)) {
+          transfersMoved += tx.amount;
+        }
+      }
+      continue;
+    }
     if (tx.type === "income") {
       moneyIn += tx.amount;
       if (isDirectDepositTransaction(tx, recurringIncomeKeys)) {
@@ -309,6 +330,7 @@ export function computeThisMonthSummary(
   cardPaymentsPaid = round2(cardPaymentsPaid);
   iouPaymentsPaid = round2(iouPaymentsPaid);
   nonCardDebtPaymentsPaid = round2(nonCardDebtPaymentsPaid);
+  transfersMoved = round2(transfersMoved);
   const debtPaymentsPaid = round2(cardPaymentsPaid + nonCardDebtPaymentsPaid);
   // Card balance payoffs settle previously/currently recorded card expenses, so exclude them from Money Out
   const moneyOut = round2(expenseOut + nonCardDebtPaymentsPaid);
@@ -327,7 +349,7 @@ export function computeThisMonthSummary(
   const totalMinimumDebtPayments = round2(cardMins + autoMin);
   const remainingDebtMinimums = round2(Math.max(0, totalMinimumDebtPayments - debtPaymentsPaid));
 
-  const breakdown = computeSpendingBreakdown(state.transactions, activeBounds);
+  const breakdown = computeSpendingBreakdown(txs, activeBounds);
   const spentByCategory = new Map<string, number>();
   for (const item of breakdown.items) {
     spentByCategory.set(item.category, item.amount);
@@ -361,6 +383,7 @@ export function computeThisMonthSummary(
     cardPaymentsPaid,
     iouPaymentsPaid,
     nonCardDebtPaymentsPaid,
+    transfersMoved,
     net,
     totalMinimumDebtPayments,
     remainingDebtMinimums,
@@ -510,9 +533,15 @@ export function computeMonthlyCashFlowSeries(
   const dailyNet = new Map<number, number>();
   const dailyEvents = new Map<number, string[]>();
 
+  const reconciledTxs = reconcileInternalTransfers(
+    state.transactions,
+    state.bankAccounts,
+    state.creditCards
+  ).reconciledTransactions;
+
   const cardIds = new Set(state.creditCards.map((c) => c.id));
   const cardNames = new Set(state.creditCards.map((c) => c.name.trim().toLowerCase()));
-  const cardPayEvents = state.transactions
+  const cardPayEvents = reconciledTxs
     .filter(
       (t) =>
         t.type === "payment" &&
@@ -521,8 +550,9 @@ export function computeMonthlyCashFlowSeries(
     )
     .map((t) => ({ date: t.date, amount: t.amount }));
 
-  for (const tx of state.transactions) {
+  for (const tx of reconciledTxs) {
     if (!tx.date.startsWith(monthPrefix)) continue;
+    if (tx.type === "transfer" || isTransferCategory(tx.category)) continue;
     if (isCreditCardPaymentTx(tx, state, cardPayEvents)) continue;
     const day = Number.parseInt(tx.date.slice(8, 10), 10);
     if (Number.isNaN(day) || day < 1 || day > daysInMonth) continue;

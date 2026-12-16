@@ -15,7 +15,6 @@ import { AccountType, FinanceState, InvestmentHolding, InvestmentTransaction } f
 import {
   inferCategoryFromMerchant,
   isBankCreditCardPaymentSignal,
-  isPaymentCategory,
   shouldSkipSyncedCardPayment,
 } from "./categories";
 import { normalizeSecurityType } from "./investments-engine";
@@ -26,6 +25,7 @@ import {
   type PlaidSyncPage,
   type PlaidSyncRawTransaction,
 } from "./sync-utils";
+import { classifyTransactionFlow, type OwnBankAccountRef } from "./cashflow-separation";
 
 declare global {
   var __pocketMoneyConnSyncLocks: Map<number, Promise<FinanceState>> | undefined;
@@ -76,6 +76,7 @@ function mapPlaidCategory(primary?: string, fallbackName?: string, detailed?: st
     if (p.includes("ENTERTAINMENT")) return "Streaming & Subscriptions";
     if (p.includes("GENERAL_MERCHANDISE")) return "Shopping & Personal";
     if (p.includes("MEDICAL")) return "Health & Gym";
+    if (p === "INCOME") return "Income";
   }
   return inferCategoryFromMerchant(fallbackName ?? "");
 }
@@ -171,6 +172,7 @@ export async function syncSimpleFinConnection(connectionId: number): Promise<Fin
     const cards: SyncedCardInput[] = [];
     const txs: SyncedTxInput[] = [];
     const validSfExternalIds: string[] = [];
+    const ownAccounts: OwnBankAccountRef[] = [];
 
     for (const acct of payload.accounts ?? []) {
       const bal = Number.parseFloat(acct.balance) || 0;
@@ -216,7 +218,19 @@ export async function syncSimpleFinConnection(connectionId: number): Promise<Fin
           isLiquid,
           provider: "simplefin",
         });
+        ownAccounts.push({
+          name: acct.name,
+          institution: inst,
+          last4,
+          accountType,
+        });
       }
+    }
+
+    for (const acct of payload.accounts ?? []) {
+      const bal = Number.parseFloat(acct.balance) || 0;
+      const extId = `sf:${acct.id}`;
+      const isCardAccount = isCreditCardName(acct.name) || bal < 0;
 
       for (const t of acct.transactions ?? []) {
         const sfExtId = `sf-tx:${t.id}`;
@@ -237,27 +251,26 @@ export async function syncSimpleFinConnection(connectionId: number): Promise<Fin
         ) {
           continue;
         }
-        const isBankCardPayment =
-          !isCardAccount &&
-          amt < 0 &&
-          (isBankCreditCardPaymentSignal(t.description, guessedCat) ||
-            isPaymentCategory(guessedCat));
-        const inferredCategory = isBankCardPayment ? "Credit Card Payment" : guessedCat;
-        const txType: "expense" | "income" | "payment" =
-          isCardInflow || isBankCardPayment || isPaymentCategory(inferredCategory)
-            ? "payment"
-            : amt > 0
-            ? "income"
-            : "expense";
+        const direction: "inflow" | "outflow" = amt > 0 ? "inflow" : "outflow";
+        const flow = classifyTransactionFlow({
+          merchant: t.description,
+          category: guessedCat,
+          amount: Math.abs(amt),
+          direction,
+          isCardAccount,
+          ownAccounts,
+          currentAccountName: acct.name,
+        });
         txs.push({
           externalId: sfExtId,
           accountExternalId: extId,
           accountName: acct.name,
           date: dateStr,
           merchant: t.description,
-          category: inferredCategory,
+          category: flow.category,
           amount: Math.abs(amt),
-          type: txType,
+          type: flow.type,
+          direction,
           pending: Boolean(t.pending),
         });
       }
@@ -391,6 +404,7 @@ function mapPlaidRawTransaction(
   t: PlaidSyncRawTransaction,
   accountNameById: Map<string, string>,
   creditAccountIds: Set<string>,
+  ownAccounts: OwnBankAccountRef[],
   fallbackLabel: string
 ): SyncedTxInput | null {
   const desc = t.merchant_name || t.name;
@@ -417,32 +431,32 @@ function mapPlaidRawTransaction(
     return null;
   }
 
-  let txType: "expense" | "income" | "payment" =
-    t.amount < 0 ? "income" : "expense";
-  let finalCategory = mappedCat;
-
-  if (isCardInflow) {
-    // Non-payment credit card inflows (e.g. merchant refund) reduce debt — never income
-    txType = "payment";
-  } else if (
-    !isCardAccount &&
-    t.amount > 0 &&
-    (isPaymentCategory(mappedCat) ||
-      isBankCreditCardPaymentSignal(desc, mappedCat, pfcDetailed || pfc))
-  ) {
-    txType = "payment";
-    finalCategory = isPaymentCategory(mappedCat) ? mappedCat : "Credit Card Payment";
-  }
+  const acctName = accountNameById.get(t.account_id) || fallbackLabel;
+  const direction: "inflow" | "outflow" = t.amount < 0 ? "inflow" : "outflow";
+  const flow = classifyTransactionFlow({
+    merchant: desc,
+    category: mappedCat,
+    amount: Math.abs(t.amount),
+    direction,
+    isCardAccount,
+    pfcPrimary: pfc,
+    pfcDetailed,
+    ownAccounts,
+    currentAccountName: acctName,
+  });
 
   return {
     externalId: `plaid-tx:${t.transaction_id}`,
     accountExternalId: `plaid:${t.account_id}`,
-    accountName: accountNameById.get(t.account_id) || fallbackLabel,
+    accountName: acctName,
     date: t.date,
     merchant: desc,
-    category: finalCategory,
+    category: flow.category,
     amount: Math.abs(t.amount),
-    type: txType,
+    type: flow.type,
+    direction,
+    pfcPrimary: pfc || undefined,
+    pfcDetailed: pfcDetailed || undefined,
     pending: Boolean(t.pending),
   };
 }
@@ -543,10 +557,24 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
     };
     const accountNameById = new Map<string, string>();
     const creditAccountIds = new Set<string>();
+    const ownPlaidAccounts: OwnBankAccountRef[] = [];
     for (const a of acctJson.accounts ?? []) {
-      accountNameById.set(a.account_id, resolvePlaidName(a));
+      const resolvedName = resolvePlaidName(a);
+      accountNameById.set(a.account_id, resolvedName);
       if (a.type === "credit" || a.subtype === "credit card") {
         creditAccountIds.add(a.account_id);
+      } else if (a.type === "depository" || a.type === "investment") {
+        ownPlaidAccounts.push({
+          name: resolvedName,
+          institution: conn.label,
+          last4: a.mask || "0000",
+          accountType:
+            a.type === "investment"
+              ? "investment"
+              : a.subtype === "savings"
+              ? "savings"
+              : "checking",
+        });
       }
     }
 
@@ -613,11 +641,23 @@ export async function syncPlaidConnection(connectionId: number): Promise<Finance
     const modifiedTxs: SyncedTxInput[] = [];
 
     for (const t of folded.added) {
-      const mapped = mapPlaidRawTransaction(t, accountNameById, creditAccountIds, conn.label);
+      const mapped = mapPlaidRawTransaction(
+        t,
+        accountNameById,
+        creditAccountIds,
+        ownPlaidAccounts,
+        conn.label
+      );
       if (mapped) txs.push(mapped);
     }
     for (const t of folded.modified) {
-      const mapped = mapPlaidRawTransaction(t, accountNameById, creditAccountIds, conn.label);
+      const mapped = mapPlaidRawTransaction(
+        t,
+        accountNameById,
+        creditAccountIds,
+        ownPlaidAccounts,
+        conn.label
+      );
       if (mapped) modifiedTxs.push(mapped);
     }
     const removedExternalIds = folded.removedTransactionIds.map((id) => `plaid-tx:${id}`);

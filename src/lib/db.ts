@@ -3,10 +3,12 @@ import { calculateLouisianaSinglePaycheck } from "./tax";
 import { normalizeMerchantKey } from "./spending-engine";
 import {
   categoryToRewardBucket,
+  getCategoryDefaultType,
   inferCategoryFromMerchant,
   isBankCreditCardPaymentSignal,
   isCreditCardPaymentSignal,
   isPaymentCategory,
+  isTransferCategory,
   matchToUserBudgetCategory,
   normalizeLegacyCategory,
 } from "./categories";
@@ -45,6 +47,11 @@ import {
   findSupersededPendingIds,
   isSyncedTransactionNote,
 } from "./sync-utils";
+import {
+  classifyTransactionFlow,
+  reconcileInternalTransfers,
+  type OwnBankAccountRef,
+} from "./cashflow-separation";
 
 declare global {
   var __supabaseClient: SupabaseClient | undefined;
@@ -368,7 +375,7 @@ function mapTransactionRow(t: {
   merchant: string;
   category: string;
   amount: number | string;
-  type: "expense" | "income" | "payment";
+  type: "expense" | "income" | "payment" | "transfer";
   notes: string | null;
   splits_json?: string | null;
 }): Transaction {
@@ -696,6 +703,24 @@ export async function getFinanceState(): Promise<FinanceState> {
       .from("transactions")
       .update({ type: "payment" })
       .in("id", paymentTypeSyncIds);
+  }
+
+  // Separate internal bank-to-bank / savings transfers from income & expenses
+  const transferReconcile = reconcileInternalTransfers(
+    transactions,
+    bankAccounts,
+    creditCards
+  );
+  if (transferReconcile.updates.length > 0) {
+    const transferIds = transferReconcile.updates.map((u) => u.id);
+    const CHUNK = 200;
+    for (let i = 0; i < transferIds.length; i += CHUNK) {
+      await supabase
+        .from("transactions")
+        .update({ type: "transfer", category: "Transfer" })
+        .in("id", transferIds.slice(i, i + CHUNK));
+    }
+    transactions = transferReconcile.reconciledTransactions;
   }
 
   const investmentHoldings: InvestmentHolding[] = [];
@@ -1230,13 +1255,16 @@ async function loadCategoryClassifier(
 export async function addTransaction(tx: Omit<Transaction, "id">): Promise<FinanceState> {
   const supabase = await ensureReady();
   const { rules, model, budgetCategories } = await loadCategoryClassifier(supabase);
-  const normalizedType =
-    isPaymentCategory(tx.category) || (tx.cardId != null && tx.type === "income")
-      ? "payment"
-      : tx.type;
+  const normalizedType = isTransferCategory(tx.category)
+    ? "transfer"
+    : isPaymentCategory(tx.category) || (tx.cardId != null && tx.type === "income")
+    ? "payment"
+    : tx.type;
   const fallbackCategory =
-    normalizedType === "payment" &&
-    (tx.category === "Income" || tx.category === "Other" || tx.category === "Uncategorized")
+    normalizedType === "transfer"
+      ? "Transfer"
+      : normalizedType === "payment" &&
+        (tx.category === "Income" || tx.category === "Other" || tx.category === "Uncategorized")
       ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, tx.merchant, {
           allowPaymentCategories: true,
           unmappedFallback: "Credit Card Payment",
@@ -1260,7 +1288,7 @@ export async function addTransaction(tx: Omit<Transaction, "id">): Promise<Finan
         ).category
       : fallbackCategory;
   const resolvedCategory =
-    budgetCategories.length > 0 && normalizedType !== "income"
+    budgetCategories.length > 0 && normalizedType !== "income" && normalizedType !== "transfer"
       ? matchToUserBudgetCategory(rawResolved, budgetCategories, tx.merchant, {
           allowPaymentCategories: normalizedType === "payment",
           unmappedFallback: rawResolved,
@@ -1287,7 +1315,7 @@ export async function importTransactionsBulk(
     merchant: string;
     category: string;
     amount: number;
-    type: "expense" | "income" | "payment";
+    type: "expense" | "income" | "payment" | "transfer";
     accountName: string;
     cardId?: number | null;
     accountId?: number | null;
@@ -1300,13 +1328,16 @@ export async function importTransactionsBulk(
   if (rows.length > 0) {
     const { error } = await supabase.from("transactions").insert(
       rows.map((r) => {
-        const normalizedType =
-          isPaymentCategory(r.category) || (r.cardId != null && r.type === "income")
-            ? "payment"
-            : r.type;
+        const normalizedType = isTransferCategory(r.category)
+          ? "transfer"
+          : isPaymentCategory(r.category) || (r.cardId != null && r.type === "income")
+          ? "payment"
+          : r.type;
         const baseCat =
-          normalizedType === "payment" &&
-          (r.category === "Income" || r.category === "Other" || r.category === "Uncategorized")
+          normalizedType === "transfer"
+            ? "Transfer"
+            : normalizedType === "payment" &&
+              (r.category === "Income" || r.category === "Other" || r.category === "Uncategorized")
             ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, r.merchant, {
                 allowPaymentCategories: true,
                 unmappedFallback: "Credit Card Payment",
@@ -1336,7 +1367,7 @@ export async function importTransactionsBulk(
           date: r.date,
           merchant: r.merchant,
           category:
-            budgetCategories.length > 0 && normalizedType !== "income"
+            budgetCategories.length > 0 && normalizedType !== "income" && normalizedType !== "transfer"
               ? matchToUserBudgetCategory(classified, budgetCategories, r.merchant, {
                   allowPaymentCategories: normalizedType === "payment",
                   unmappedFallback: classified,
@@ -1670,7 +1701,10 @@ export interface SyncedTxInput {
   merchant: string;
   category: string;
   amount: number;
-  type: "expense" | "income" | "payment";
+  type: "expense" | "income" | "payment" | "transfer";
+  direction?: "inflow" | "outflow";
+  pfcPrimary?: string;
+  pfcDetailed?: string;
   pending?: boolean;
 }
 
@@ -1963,7 +1997,17 @@ export async function applySyncedData(
   const dedupedModified = deduplicateByExternalId(txOptions?.modifiedTxs ?? []);
 
   if (dedupedAdded.length > 0 || dedupedModified.length > 0) {
-    const { rules, model, budgetCategories } = await loadCategoryClassifier(supabase);
+    const [{ rules, model, budgetCategories }, allBanksRes] = await Promise.all([
+      loadCategoryClassifier(supabase),
+      supabase.from("bank_accounts").select("id, name, institution, last4, account_type"),
+    ]);
+    const ownBankRefs: OwnBankAccountRef[] = (allBanksRes.data ?? []).map((b) => ({
+      id: b.id as number,
+      name: String(b.name ?? ""),
+      institution: String(b.institution ?? ""),
+      last4: String(b.last4 ?? ""),
+      accountType: String(b.account_type ?? ""),
+    }));
 
     const resolveTargetAccount = (t: SyncedTxInput) => {
       const extBankId = t.accountExternalId
@@ -1991,18 +2035,41 @@ export async function applySyncedData(
       ) {
         return null;
       }
-      const normalizedType =
-        isPaymentCategory(t.category) || (cardId != null && t.type === "income")
-          ? "payment"
-          : t.type;
+      let resolvedFlowType = t.type;
+      let resolvedFlowCat = t.category;
+      if (cardId == null && resolvedFlowType !== "payment" && resolvedFlowType !== "transfer") {
+        const direction =
+          t.direction ?? (resolvedFlowType === "income" ? "inflow" : "outflow");
+        const flow = classifyTransactionFlow({
+          merchant: t.merchant,
+          category: t.category,
+          amount: t.amount,
+          direction,
+          isCardAccount: false,
+          pfcPrimary: t.pfcPrimary,
+          pfcDetailed: t.pfcDetailed,
+          ownAccounts: ownBankRefs,
+          currentAccountId: bankId,
+          currentAccountName: finalAcctName,
+        });
+        resolvedFlowType = flow.type;
+        resolvedFlowCat = flow.category;
+      }
+      const normalizedType = isTransferCategory(resolvedFlowCat) || resolvedFlowType === "transfer"
+        ? "transfer"
+        : isPaymentCategory(resolvedFlowCat) || (cardId != null && resolvedFlowType === "income")
+        ? "payment"
+        : resolvedFlowType;
       const baseCat =
-        normalizedType === "payment" &&
-        (t.category === "Income" || t.category === "Other" || t.category === "Uncategorized")
+        normalizedType === "transfer"
+          ? "Transfer"
+          : normalizedType === "payment" &&
+            (resolvedFlowCat === "Income" || resolvedFlowCat === "Other" || resolvedFlowCat === "Uncategorized")
           ? matchToUserBudgetCategory("Credit Card Payment", budgetCategories, t.merchant, {
               allowPaymentCategories: true,
               unmappedFallback: "Credit Card Payment",
             })
-          : normalizeLegacyCategory(t.category, {
+          : normalizeLegacyCategory(resolvedFlowCat, {
               merchant: t.merchant,
               isCardAccount: cardId != null,
               txType: normalizedType,
@@ -2028,7 +2095,9 @@ export async function applySyncedData(
         date: t.date,
         merchant: t.merchant,
         category:
-          budgetCategories.length > 0 && normalizedType !== "income"
+          budgetCategories.length > 0 &&
+          normalizedType !== "income" &&
+          normalizedType !== "transfer"
             ? matchToUserBudgetCategory(classified, budgetCategories, t.merchant, {
                 allowPaymentCategories: normalizedType === "payment",
                 unmappedFallback: classified,
@@ -2203,17 +2272,28 @@ export async function recategorizeTransaction(
 
   const { data: currentTx } = await supabase
     .from("transactions")
-    .select("notes")
+    .select("notes, type")
     .eq("id", transactionId)
     .maybeSingle();
 
   const updatePayload: Record<string, unknown> = { category, splits_json: null };
-  if (isPaymentCategory(category)) {
+  if (isTransferCategory(category)) {
+    updatePayload.type = "transfer";
+  } else if (isPaymentCategory(category)) {
     updatePayload.type = "payment";
+  } else if (
+    currentTx &&
+    (currentTx.type === "transfer" || currentTx.type === "payment")
+  ) {
+    updatePayload.type = getCategoryDefaultType(category);
   }
   if (
     currentTx &&
-    (isSyncedTransactionNote(currentTx.notes) || currentTx.notes === "CSV Import")
+    (isSyncedTransactionNote(currentTx.notes) ||
+      currentTx.notes === "CSV Import" ||
+      !currentTx.notes ||
+      isTransferCategory(category) ||
+      currentTx.type === "transfer")
   ) {
     updatePayload.notes = "User categorized";
   }
@@ -2237,10 +2317,13 @@ export async function recategorizeTransaction(
     throwIfError(ruleErr, "Save category rule");
 
     // Re-apply rule to existing unsplit transactions matching the pattern
+    const targetTypes = isTransferCategory(category)
+      ? ["expense", "income", "payment", "transfer"]
+      : ["expense", "payment"];
     const { data: allExpenses, error: listErr } = await supabase
       .from("transactions")
       .select("id, merchant, splits_json, type")
-      .in("type", ["expense", "payment"]);
+      .in("type", targetTypes);
     throwIfError(listErr, "List expenses for rule");
 
     const matchingIds = (allExpenses ?? [])
@@ -2254,7 +2337,10 @@ export async function recategorizeTransaction(
 
     if (matchingIds.length > 0) {
       const bulkUpdate: Record<string, unknown> = { category };
-      if (isPaymentCategory(category)) {
+      if (isTransferCategory(category)) {
+        bulkUpdate.type = "transfer";
+        bulkUpdate.notes = "User categorized";
+      } else if (isPaymentCategory(category)) {
         bulkUpdate.type = "payment";
       }
       const { error: bulkErr } = await supabase

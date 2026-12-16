@@ -42,7 +42,7 @@ export default function DashboardPage() {
   const [txMerchant, setTxMerchant] = useState("");
   const [txAmount, setTxAmount] = useState("");
   const [txCategory, setTxCategory] = useState("");
-  const [txType, setTxType] = useState<"expense" | "income" | "payment">("expense");
+  const [txType, setTxType] = useState<"expense" | "income" | "payment" | "transfer">("expense");
   const [txAccount, setTxAccount] = useState("Primary Checking");
 
   const budgetCategories = useMemo(
@@ -107,7 +107,11 @@ export default function DashboardPage() {
     e.preventDefault();
     const amt = Number.parseFloat(txAmount);
     const activeCategory =
-      txCategory && budgetCategories.includes(txCategory)
+      txType === "transfer"
+        ? "Transfer"
+        : txType === "income"
+        ? "Income"
+        : txCategory && budgetCategories.includes(txCategory)
         ? txCategory
         : (budgetCategories[0] ?? "");
     if (!txMerchant.trim() || Number.isNaN(amt) || amt <= 0) return;
@@ -244,6 +248,11 @@ export default function DashboardPage() {
               {monthSummary.net >= 0 ? "+" : ""}
               {fmtCurrencyExact(monthSummary.net)}
             </p>
+            {monthSummary.transfersMoved > 0 && (
+              <p className="mt-0.5 text-[11px] text-[#8f8c85] tabular-nums">
+                Excl. {fmtCurrency(monthSummary.transfersMoved)} internal transfers
+              </p>
+            )}
           </Link>
 
           <Link
@@ -294,9 +303,13 @@ export default function DashboardPage() {
             <select
               value={txType}
               onChange={(e) => {
-                const nextType = e.target.value as "expense" | "income" | "payment";
+                const nextType = e.target.value as "expense" | "income" | "payment" | "transfer";
                 setTxType(nextType);
-                if (nextType === "payment") {
+                if (nextType === "transfer") {
+                  setTxCategory("Transfer");
+                } else if (nextType === "income") {
+                  setTxCategory("Income");
+                } else if (nextType === "payment") {
                   const paymentMatch = budgetCategories.find((c) => isPaymentCategory(c));
                   if (paymentMatch) setTxCategory(paymentMatch);
                 } else if (nextType === "expense" && isPaymentCategory(txCategory)) {
@@ -309,6 +322,7 @@ export default function DashboardPage() {
               <option value="expense">Expense</option>
               <option value="payment">Payment</option>
               <option value="income">Income</option>
+              <option value="transfer">Transfer</option>
             </select>
             <div className="flex gap-1.5">
               <select
