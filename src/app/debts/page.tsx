@@ -70,7 +70,7 @@ function DebtsContent() {
 
   const [viewMode, setViewMode] = useState<"accounts" | "calendar" | "optimizer">(initialView);
   const [strategy, setStrategy] = useState<DebtStrategy>("avalanche");
-  const [paydayWeekday, setPaydayWeekday] = useState<number | null>(4); // 4 = Thursday
+  const [paydayWeekday, setPaydayWeekday] = useState<number | null>(3); // 3 = Wednesday
   const [weeklyTakeHomePay, setWeeklyTakeHomePay] = useState<number>(1400);
   const [personalDebtMonthEndBudget, setPersonalDebtMonthEndBudget] = useState<number>(1000);
   const [customCardTotalBudget, setCustomCardTotalBudget] = useState<number | null>(null);
@@ -97,9 +97,11 @@ function DebtsContent() {
     id: number;
     name: string;
     balance: number;
+    suggestedAmount?: number;
   } | null>(null);
   const [payAmount, setPayAmount] = useState("");
   const [payNote, setPayNote] = useState("");
+  const [calendarAmountDrafts, setCalendarAmountDrafts] = useState<Record<string, string>>({});
 
   const activeCalYear = calYM?.year ?? refDateObj.getFullYear();
   const activeCalMonth = calYM?.month ?? refDateObj.getMonth();
@@ -128,8 +130,11 @@ function DebtsContent() {
 
   const activeCardTotalBudget =
     customCardTotalBudget ??
-    Math.round((totalCardMinimums + (state?.taxSettings.monthlyExtraDebtBudget ?? 1400)) * 100) /
-      100;
+    Math.max(
+      3000,
+      Math.round((totalCardMinimums + (state?.taxSettings.monthlyExtraDebtBudget ?? 3000)) * 100) /
+        100
+    );
   const activeExtra = Math.max(0, Math.round((activeCardTotalBudget - totalCardMinimums) * 100) / 100);
 
   const scheduleStartDateIso = todayIso > "2026-12-16" ? todayIso : "2026-12-16";
@@ -181,7 +186,13 @@ function DebtsContent() {
 
   const effectiveSimExtra = useMemo(() => {
     const guardedCardExtra = cardPlan
-      ? Math.max(0, Math.round((cardPlan.totalCardBudget - totalCardMinimums) * 100) / 100)
+      ? Math.max(
+          0,
+          Math.round(
+            (cardPlan.totalCardBudget + cardPlan.loggedCardTotalThisMonth - totalCardMinimums) *
+              100
+          ) / 100
+        )
       : activeExtra;
     const personalExtra = activePersonalDebtTotal > 0 ? personalDebtMonthEndBudget : 0;
     return Math.round((guardedCardExtra + personalExtra) * 100) / 100;
@@ -277,7 +288,7 @@ function DebtsContent() {
   };
 
   const sliderMaxBudget = Math.max(
-    4000,
+    5000,
     Math.ceil(Math.max(summary.totalCardsDebt, totalCardMinimums + 3000) / 100) * 100
   );
 
@@ -423,9 +434,9 @@ function DebtsContent() {
                     }
                     className="rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-2.5 py-1.5 text-xs font-medium text-[#171614]"
                   >
-                    <option value="4">Every Thursday (Payday)</option>
+                    <option value="3">Every Wednesday (Payday)</option>
+                    <option value="4">Every Thursday</option>
                     <option value="5">Every Friday</option>
-                    <option value="3">Every Wednesday</option>
                     <option value="1">Every Monday</option>
                     <option value="auto">Auto (Due-Date Optimal)</option>
                   </select>
@@ -525,7 +536,7 @@ function DebtsContent() {
                   </div>
                   <div className="mt-2 grid grid-cols-3 gap-1.5 rounded-lg border border-[#e4e1da] bg-white p-2 text-[10px] tabular-nums">
                     <div>
-                      <p className="text-[#8f8c85]">Start Bank Bal</p>
+                      <p className="text-[#8f8c85]">Start Checking</p>
                       <p className="font-mono font-semibold text-[#171614]">
                         {fmtCurrency(cardPlan.startingCash)}
                       </p>
@@ -537,7 +548,7 @@ function DebtsContent() {
                       </p>
                     </div>
                     <div>
-                      <p className="text-[#8f8c85]">End Bank Bal</p>
+                      <p className="text-[#8f8c85]">End Checking</p>
                       <p
                         className={`font-mono font-semibold ${
                           cardPlan.endingCash < 0 ? "text-red-600" : "text-[#14533c]"
@@ -735,8 +746,14 @@ function DebtsContent() {
                             </span>
                           </div>
                           <div className="font-mono text-[11px] text-[#6d6a64] tabular-nums">
-                            {fmtCurrency(p.balance)} bal · {p.apr.toFixed(1)}% APR ·{" "}
-                            {p.utilizationPct.toFixed(0)}% util
+                            {fmtCurrency(p.balance)} start →{" "}
+                            <span className="font-semibold text-[#14533c]">
+                              {fmtCurrency(
+                                p.remainingAfter ?? Math.max(0, p.balance - p.recommendedAmount)
+                              )}{" "}
+                              after
+                            </span>{" "}
+                            · {p.apr.toFixed(1)}% APR · {p.utilizationPct.toFixed(0)}% util
                           </div>
                         </td>
                         <td className="py-2.5 text-right font-mono tabular-nums text-[#6d6a64]">
@@ -802,6 +819,9 @@ function DebtsContent() {
                 </div>
                 <span className="rounded-full bg-[#eef5f1] px-3 py-1 font-mono text-xs font-semibold text-[#14533c]">
                   {cardPlan.paydaySchedule.length} Paydays · {fmtCurrency(cardPlan.totalCardBudget)} cards
+                  {cardPlan.loggedCardTotalThisMonth > 0
+                    ? ` (${fmtCurrency(cardPlan.loggedCardTotalThisMonth)} paid)`
+                    : ""}
                   {cardPlan.personalDebtScheduled > 0
                     ? ` + ${fmtCurrency(cardPlan.personalDebtScheduled)} personal`
                     : ""}
@@ -828,7 +848,11 @@ function DebtsContent() {
                             +{fmtCurrency(wk.paycheckInflow)} Paycheck
                           </p>
                         ) : (
-                          <p className="text-[11px] text-[#8f8c85]">Payday slot</p>
+                          <p className="text-[11px] text-[#8f8c85]">
+                            {wk.dateIso === scheduleStartDateIso
+                              ? "Payday today (in current bal)"
+                              : "Payday slot"}
+                          </p>
                         )}
                       </div>
                       <div className="text-right font-mono tabular-nums">
@@ -840,12 +864,33 @@ function DebtsContent() {
                     </div>
 
                     <div className="mt-3 space-y-2">
-                      {wk.payments.length === 0 && wk.personalDebtPayment === 0 ? (
+                      {wk.payments.length === 0 &&
+                      wk.personalDebtPayment === 0 &&
+                      wk.loggedPayments.length === 0 ? (
                         <p className="text-xs text-[#8f8c85]">
                           No debt payment scheduled this week.
                         </p>
                       ) : (
                         <>
+                          {wk.loggedPayments.map((lp) => (
+                            <div
+                              key={`wk-logged-${lp.logId}`}
+                              className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="inline-flex items-center gap-1 truncate text-xs font-semibold text-emerald-900">
+                                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+                                  Paid · {lp.targetName}
+                                </span>
+                                <span className="shrink-0 font-mono text-xs font-bold text-emerald-700 tabular-nums">
+                                  {fmtCurrencyExact(lp.amount)}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 truncate text-[10px] text-emerald-700">
+                                {lp.note || `Logged ${lp.dateIso}`}
+                              </p>
+                            </div>
+                          ))}
                           {wk.payments.map((pmt) => (
                             <div
                               key={`${wk.day}-${pmt.cardId}`}
@@ -881,6 +926,7 @@ function DebtsContent() {
                                     id: pmt.cardId,
                                     name: pmt.cardName,
                                     balance: pmt.amount + pmt.remainingAfter,
+                                    suggestedAmount: pmt.amount,
                                   });
                                   setPayAmount(String(pmt.amount));
                                   setPayNote(`Scheduled ${wk.label} payment`);
@@ -901,33 +947,41 @@ function DebtsContent() {
                                   {fmtCurrencyExact(wk.personalDebtPayment)}
                                 </span>
                               </div>
-                              <p className="mt-0.5 text-[10px] text-violet-700">
-                                Final paycheck month-end allocation
-                              </p>
+                              <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-violet-700 tabular-nums">
+                                <span>Final paycheck month-end</span>
+                                {wk.personalDebtRemainingBefore > 0 && (
+                                  <span>
+                                    Bal after: {fmtCurrency(wk.personalDebtRemainingAfter)}
+                                  </span>
+                                )}
+                              </div>
                               {firstOwedPersonalDebt && (
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
+                                    const suggested = Math.min(
+                                      wk.personalDebtPayment,
+                                      wk.personalDebtRemainingBefore > 0
+                                        ? wk.personalDebtRemainingBefore
+                                        : firstOwedPersonalDebt.balance
+                                    );
                                     setPayTarget({
                                       type: "personal",
                                       id: firstOwedPersonalDebt.id,
                                       name: firstOwedPersonalDebt.personName,
-                                      balance: firstOwedPersonalDebt.balance,
+                                      balance:
+                                        wk.personalDebtRemainingBefore > 0
+                                          ? wk.personalDebtRemainingBefore
+                                          : firstOwedPersonalDebt.balance,
+                                      suggestedAmount: suggested,
                                     });
-                                    setPayAmount(
-                                      String(
-                                        Math.min(
-                                          wk.personalDebtPayment,
-                                          firstOwedPersonalDebt.balance
-                                        )
-                                      )
-                                    );
+                                    setPayAmount(String(suggested));
                                     setPayNote(`Month-end personal debt payment (${wk.label})`);
                                   }}
                                   className="mt-1.5 w-full rounded border border-violet-200 bg-white py-1 text-[10px] font-medium text-violet-900 hover:bg-violet-100/60"
                                 >
-                                  Log Pay → {firstOwedPersonalDebt.personName}
+                                  Log Pay ({fmtCurrencyExact(Math.min(wk.personalDebtPayment, wk.personalDebtRemainingBefore > 0 ? wk.personalDebtRemainingBefore : firstOwedPersonalDebt.balance))}) → {firstOwedPersonalDebt.personName}
                                 </button>
                               )}
                             </div>
@@ -1087,6 +1141,15 @@ function DebtsContent() {
                       </div>
 
                       <div className="mt-1 w-full space-y-1">
+                        {cell.loggedPayments.map((lp) => (
+                          <div
+                            key={`cell-logged-${lp.logId}`}
+                            className="truncate rounded border border-emerald-300 bg-emerald-100 px-1 py-0.5 font-mono text-[10px] font-semibold text-emerald-900 tabular-nums"
+                            title={`Paid ${lp.targetName}: ${fmtCurrencyExact(lp.amount)}`}
+                          >
+                            ✓ Paid {fmtCurrency(lp.amount)} · {lp.targetName}
+                          </div>
+                        ))}
                         {cell.recommendedPays.map((p) => (
                           <div
                             key={`pay-${p.cardId}`}
@@ -1099,7 +1162,11 @@ function DebtsContent() {
                         {cell.personalDebtPayment > 0 && (
                           <div
                             className="truncate rounded bg-violet-700 px-1 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums"
-                            title={`Personal Debt Budget (Final Paycheck): ${fmtCurrencyExact(cell.personalDebtPayment)}`}
+                            title={
+                              cell.personalDebtRemainingBefore > 0
+                                ? `Personal Debt Budget: ${fmtCurrencyExact(cell.personalDebtPayment)} (Total personal debt ${fmtCurrencyExact(cell.personalDebtRemainingBefore)} → ${fmtCurrencyExact(cell.personalDebtRemainingAfter)})`
+                                : `Personal Debt Budget (Final Paycheck): ${fmtCurrencyExact(cell.personalDebtPayment)}`
+                            }
                           >
                             Personal {fmtCurrency(cell.personalDebtPayment)}
                           </div>
@@ -1111,6 +1178,15 @@ function DebtsContent() {
                             title={`${d.cardName} Due (Min ${fmtCurrency(d.minPayment)})`}
                           >
                             Due: {d.cardName}
+                          </div>
+                        ))}
+                        {cell.statementCloses.map((st) => (
+                          <div
+                            key={`stmt-${st.cardId}`}
+                            className="truncate rounded border border-amber-300/60 bg-amber-50 px-1 py-0.5 font-mono text-[10px] font-medium text-amber-800 tabular-nums"
+                            title={`${st.cardName} statement closes: +${fmtCurrencyExact(st.interestAdded)} interest → ${fmtCurrencyExact(st.balanceAfterInterest)}`}
+                          >
+                            Stmt +{fmtCurrencyExact(st.interestAdded)} · {st.cardName}
                           </div>
                         ))}
                         {cell.expenses.map((ex) => (
@@ -1168,6 +1244,12 @@ function DebtsContent() {
                         Open: {fmtCurrencyExact(selectedDayData.openingCash)}
                       </p>
                     )}
+                    {(cardPlan.startingPersonalDebtBalance > 0 ||
+                      selectedDayData.personalDebtPayment > 0) && (
+                      <p className="text-[10px] text-violet-700">
+                        Personal debt left: {fmtCurrencyExact(selectedDayData.personalDebtRemainingAfter)}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -1175,8 +1257,10 @@ function DebtsContent() {
               {selectedDayData && (
                 <div className="mt-4 space-y-3 text-xs">
                   {selectedDayData.recommendedPays.length === 0 &&
+                  selectedDayData.loggedPayments.length === 0 &&
                   selectedDayData.personalDebtPayment === 0 &&
                   selectedDayData.cardDues.length === 0 &&
+                  selectedDayData.statementCloses.length === 0 &&
                   selectedDayData.expenses.length === 0 &&
                   selectedDayData.incomes.length === 0 ? (
                     <p className="rounded-lg border border-dashed border-[#e4e1da] p-4 text-center text-[#6d6a64]">
@@ -1184,75 +1268,222 @@ function DebtsContent() {
                     </p>
                   ) : (
                     <>
-                      {selectedDayData.personalDebtPayment > 0 && (
-                        <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
-                          <div className="flex items-center justify-between">
-                            <span className="font-semibold text-violet-900">
-                              Personal Debt Budget
-                            </span>
-                            <span className="font-mono font-bold text-violet-700 tabular-nums">
-                              -{fmtCurrencyExact(selectedDayData.personalDebtPayment)}
-                            </span>
-                          </div>
-                          <p className="mt-1 text-[11px] text-violet-700">
-                            Scheduled on final paycheck of the month (starts Jan 2027).
-                          </p>
-                          {firstOwedPersonalDebt && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setPayTarget({
-                                  type: "personal",
-                                  id: firstOwedPersonalDebt.id,
-                                  name: firstOwedPersonalDebt.personName,
-                                  balance: firstOwedPersonalDebt.balance,
-                                });
-                                setPayAmount(
-                                  String(
-                                    Math.min(
-                                      selectedDayData.personalDebtPayment,
-                                      firstOwedPersonalDebt.balance
-                                    )
-                                  )
-                                );
-                                setPayNote(`Month-end personal debt payment (${selectedDayData.dateIso})`);
-                              }}
-                              className="mt-2 rounded border border-violet-200 bg-white px-2.5 py-1 text-[11px] font-medium text-violet-900 hover:bg-violet-100/60"
-                            >
-                              Log Payment ({firstOwedPersonalDebt.personName})
-                            </button>
-                          )}
-                        </div>
-                      )}
-                      {selectedDayData.recommendedPays.map((p) => (
+                      {selectedDayData.loggedPayments.map((lp) => (
                         <div
-                          key={`sel-pay-${p.cardId}`}
-                          className="rounded-lg border border-[#14533c]/30 bg-[#eef5f1] p-3"
+                          key={`sel-logged-${lp.logId}`}
+                          className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 p-3"
                         >
-                          <div className="flex items-center justify-between">
-                            <span className="font-semibold text-[#14533c]">
-                              Pay {p.cardName}
-                            </span>
-                            <span className="font-mono font-bold text-[#14533c] tabular-nums">
-                              {fmtCurrencyExact(p.recommendedAmount)}
-                            </span>
+                          <div>
+                            <p className="inline-flex items-center gap-1.5 font-semibold text-emerald-900">
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
+                              Paid {lp.targetName}
+                            </p>
+                            <p className="text-[11px] text-emerald-700">
+                              {lp.note || `Logged on ${lp.dateIso}`}
+                            </p>
                           </div>
-                          <p className="mt-1 text-[11px] text-[#355346]">{p.reason}</p>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPayTarget({
-                                type: "card",
-                                id: p.cardId,
-                                name: p.cardName,
-                                balance: p.balance,
-                              });
-                              setPayAmount(String(p.recommendedAmount));
-                            }}
-                            className="mt-2 rounded border border-[#14533c]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#14533c] hover:bg-[#f4f8f6]"
+                          <span className="font-mono font-bold text-emerald-700 tabular-nums">
+                            {fmtCurrencyExact(lp.amount)}
+                          </span>
+                        </div>
+                      ))}
+                      {selectedDayData.personalDebtPayment > 0 && (() => {
+                        const draftKey = `${selectedDayData.dateIso}-personal`;
+                        const rawDraft = calendarAmountDrafts[draftKey];
+                        const defaultPersonalAmt =
+                          firstOwedPersonalDebt && selectedDayData.personalDebtRemainingBefore > 0
+                            ? Math.min(
+                                selectedDayData.personalDebtPayment,
+                                selectedDayData.personalDebtRemainingBefore
+                              )
+                            : selectedDayData.personalDebtPayment;
+                        const effectivePersonalAmt =
+                          rawDraft !== undefined && rawDraft !== ""
+                            ? Math.max(0, Number.parseFloat(rawDraft) || 0)
+                            : defaultPersonalAmt;
+                        const remAfterPersonal = Math.max(
+                          0,
+                          Math.round(
+                            (selectedDayData.personalDebtRemainingBefore - effectivePersonalAmt) *
+                              100
+                          ) / 100
+                        );
+                        return (
+                          <div className="rounded-lg border border-violet-200 bg-violet-50 p-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-violet-900">
+                                Personal Debt Budget
+                              </span>
+                              <div className="flex items-center gap-1 rounded border border-violet-300 bg-white px-1.5 py-0.5">
+                                <span className="font-mono text-[11px] text-violet-600">$</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  aria-label="Personal debt payment amount"
+                                  value={rawDraft ?? String(defaultPersonalAmt)}
+                                  onChange={(e) =>
+                                    setCalendarAmountDrafts((prev) => ({
+                                      ...prev,
+                                      [draftKey]: e.target.value,
+                                    }))
+                                  }
+                                  className="w-20 bg-transparent text-right font-mono text-xs font-bold text-violet-800 tabular-nums focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                            <p className="mt-1 text-[11px] text-violet-700">
+                              Suggested {fmtCurrencyExact(defaultPersonalAmt)} on final paycheck of
+                              the month (starts Jan 2027).
+                            </p>
+                            {selectedDayData.personalDebtRemainingBefore > 0 && (
+                              <p className="mt-0.5 font-mono text-[10px] text-violet-800 tabular-nums">
+                                Bal before: {fmtCurrencyExact(selectedDayData.personalDebtRemainingBefore)} → after:{" "}
+                                {fmtCurrencyExact(remAfterPersonal)}
+                              </p>
+                            )}
+                            <div className="mt-2 flex items-center gap-2">
+                              {firstOwedPersonalDebt && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPayTarget({
+                                      type: "personal",
+                                      id: firstOwedPersonalDebt.id,
+                                      name: firstOwedPersonalDebt.personName,
+                                      balance:
+                                        selectedDayData.personalDebtRemainingBefore > 0
+                                          ? selectedDayData.personalDebtRemainingBefore
+                                          : firstOwedPersonalDebt.balance,
+                                      suggestedAmount: defaultPersonalAmt,
+                                    });
+                                    setPayAmount(String(effectivePersonalAmt));
+                                    setPayNote(`Month-end personal debt payment (${selectedDayData.dateIso})`);
+                                  }}
+                                  className="rounded border border-violet-200 bg-white px-2.5 py-1 text-[11px] font-medium text-violet-900 hover:bg-violet-100/60"
+                                >
+                                  Log Payment ({firstOwedPersonalDebt.personName})
+                                </button>
+                              )}
+                              {rawDraft !== undefined &&
+                                Number.parseFloat(rawDraft) !== defaultPersonalAmt && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCalendarAmountDrafts((prev) => {
+                                        const next = { ...prev };
+                                        delete next[draftKey];
+                                        return next;
+                                      })
+                                    }
+                                    className="text-[10px] font-medium text-violet-700 underline"
+                                  >
+                                    Reset
+                                  </button>
+                                )}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                      {selectedDayData.recommendedPays.map((p) => {
+                        const draftKey = `${selectedDayData.dateIso}-card-${p.cardId}`;
+                        const rawDraft = calendarAmountDrafts[draftKey];
+                        const effectiveAmt =
+                          rawDraft !== undefined && rawDraft !== ""
+                            ? Math.max(0, Number.parseFloat(rawDraft) || 0)
+                            : p.recommendedAmount;
+                        const computedAfter = Math.max(
+                          0,
+                          Math.round((p.balance - effectiveAmt) * 100) / 100
+                        );
+                        return (
+                          <div
+                            key={`sel-pay-${p.cardId}`}
+                            className="rounded-lg border border-[#14533c]/30 bg-[#eef5f1] p-3"
                           >
-                            Log Payment
-                          </button>
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-[#14533c]">
+                                Pay {p.cardName}
+                              </span>
+                              <div className="flex items-center gap-1 rounded border border-[#14533c]/30 bg-white px-1.5 py-0.5">
+                                <span className="font-mono text-[11px] text-[#355346]">$</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  aria-label={`Payment amount for ${p.cardName}`}
+                                  value={rawDraft ?? String(p.recommendedAmount)}
+                                  onChange={(e) =>
+                                    setCalendarAmountDrafts((prev) => ({
+                                      ...prev,
+                                      [draftKey]: e.target.value,
+                                    }))
+                                  }
+                                  className="w-20 bg-transparent text-right font-mono text-xs font-bold text-[#14533c] tabular-nums focus:outline-none"
+                                />
+                              </div>
+                            </div>
+                            <p className="mt-1 text-[11px] text-[#355346]">{p.reason}</p>
+                            <p className="mt-0.5 font-mono text-[10px] text-[#355346] tabular-nums">
+                              Bal before: {fmtCurrencyExact(p.balance)} → after:{" "}
+                              {fmtCurrencyExact(computedAfter)}
+                            </p>
+                            <div className="mt-2 flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setPayTarget({
+                                    type: "card",
+                                    id: p.cardId,
+                                    name: p.cardName,
+                                    balance: p.balance,
+                                    suggestedAmount: p.recommendedAmount,
+                                  });
+                                  setPayAmount(String(effectiveAmt));
+                                  setPayNote(`Scheduled ${selectedDayData.dateIso} payment`);
+                                }}
+                                className="rounded border border-[#14533c]/30 bg-white px-2.5 py-1 text-[11px] font-medium text-[#14533c] hover:bg-[#f4f8f6]"
+                              >
+                                Log Payment
+                              </button>
+                              {rawDraft !== undefined &&
+                                Number.parseFloat(rawDraft) !== p.recommendedAmount && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCalendarAmountDrafts((prev) => {
+                                        const next = { ...prev };
+                                        delete next[draftKey];
+                                        return next;
+                                      })
+                                    }
+                                    className="text-[10px] font-medium text-[#355346] underline"
+                                  >
+                                    Reset to {fmtCurrencyExact(p.recommendedAmount)}
+                                  </button>
+                                )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {selectedDayData.statementCloses.map((st) => (
+                        <div
+                          key={`sel-stmt-${st.cardId}`}
+                          className="flex items-center justify-between rounded-lg border border-amber-200 bg-amber-50 p-3"
+                        >
+                          <div>
+                            <p className="font-semibold text-amber-900">
+                              {st.cardName} Statement Closes
+                            </p>
+                            <p className="text-[11px] text-amber-800 tabular-nums">
+                              {st.apr.toFixed(2)}% APR on {fmtCurrencyExact(st.balanceBeforeInterest)} →{" "}
+                              {fmtCurrencyExact(st.balanceAfterInterest)}
+                            </p>
+                          </div>
+                          <span className="font-mono text-xs font-semibold text-amber-800 tabular-nums">
+                            +{fmtCurrencyExact(st.interestAdded)} int
+                          </span>
                         </div>
                       ))}
 
@@ -2208,61 +2439,123 @@ function DebtsContent() {
       )}
 
       {/* Record Payment Modal */}
-      {payTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <form
-            onSubmit={handlePaySubmit}
-            className="w-full max-w-md rounded-xl border border-[#e4e1da] bg-white p-5 shadow-lg"
-          >
-            <h3 className="text-base font-semibold text-[#171614]">
-              Record Payment — {payTarget.name}
-            </h3>
-            <p className="mt-1 text-xs text-[#6d6a64]">
-              Remaining balance: {fmtCurrencyExact(payTarget.balance)}
-            </p>
-            <div className="mt-4 space-y-3">
-              <label className="block text-xs font-medium text-[#5b5853]">
-                Amount ($)
-                <input
-                  type="number"
-                  step="0.01"
-                  required
-                  value={payAmount}
-                  onChange={(e) => setPayAmount(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
-                />
-              </label>
-              <label className="block text-xs font-medium text-[#5b5853]">
-                Note
-                <input
-                  type="text"
-                  placeholder="e.g. Zelle / Venmo / Online"
-                  value={payNote}
-                  onChange={(e) => setPayNote(e.target.value)}
-                  className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 text-sm"
-                />
-              </label>
-            </div>
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPayTarget(null)}
-                className="rounded-lg border border-[#e4e1da] px-3 py-1.5 text-xs font-medium text-[#5b5853]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#14533c] px-4 py-1.5 text-xs font-medium text-white"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Save Payment
-              </button>
-            </div>
-          </form>
-        </div>
-      )}
+      {payTarget && (() => {
+        const parsedPay = Number.parseFloat(payAmount);
+        const validPay = Number.isFinite(parsedPay) && parsedPay > 0 ? parsedPay : 0;
+        const previewRemainingAfter = Math.max(
+          0,
+          Math.round((payTarget.balance - validPay) * 100) / 100
+        );
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+            <form
+              onSubmit={handlePaySubmit}
+              className="w-full max-w-md rounded-xl border border-[#e4e1da] bg-white p-5 shadow-lg"
+            >
+              <h3 className="text-base font-semibold text-[#171614]">
+                Record Payment — {payTarget.name}
+              </h3>
+              <p className="mt-1 text-xs text-[#6d6a64] tabular-nums">
+                Balance before: {fmtCurrencyExact(payTarget.balance)} → after:{" "}
+                <strong className="font-mono text-[#14533c]">
+                  {fmtCurrencyExact(previewRemainingAfter)}
+                </strong>
+              </p>
+              <div className="mt-4 space-y-3">
+                {payTarget.type === "personal" && activeOwedPersonalDebts.length > 1 && (
+                  <label className="block text-xs font-medium text-[#5b5853]">
+                    Apply To Person
+                    <select
+                      value={payTarget.id}
+                      onChange={(e) => {
+                        const chosen = activeOwedPersonalDebts.find(
+                          (d) => d.id === Number(e.target.value)
+                        );
+                        if (chosen) {
+                          setPayTarget({
+                            ...payTarget,
+                            id: chosen.id,
+                            name: chosen.personName,
+                            balance: chosen.balance,
+                          });
+                        }
+                      }}
+                      className="mt-1 w-full rounded-lg border border-[#e4e1da] bg-[#faf9f6] px-3 py-2 text-sm text-[#171614]"
+                    >
+                      {activeOwedPersonalDebts.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.personName} ({fmtCurrencyExact(d.balance)} left)
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <label className="block text-xs font-medium text-[#5b5853]">
+                  Amount ($)
+                  <input
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    required
+                    autoFocus
+                    value={payAmount}
+                    onChange={(e) => setPayAmount(e.target.value)}
+                    onFocus={(e) => e.target.select()}
+                    className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 font-mono text-sm tabular-nums"
+                  />
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {payTarget.suggestedAmount != null && payTarget.suggestedAmount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPayAmount(String(payTarget.suggestedAmount))}
+                      className="rounded border border-[#e4e1da] bg-[#faf9f6] px-2 py-0.5 font-mono text-[10px] font-medium text-[#14533c] hover:bg-[#eef5f1]"
+                    >
+                      Suggested ({fmtCurrencyExact(payTarget.suggestedAmount)})
+                    </button>
+                  )}
+                  {payTarget.balance > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPayAmount(String(payTarget.balance))}
+                      className="rounded border border-[#e4e1da] bg-[#faf9f6] px-2 py-0.5 font-mono text-[10px] font-medium text-[#5b5853] hover:bg-[#efede7]"
+                    >
+                      Full Balance ({fmtCurrencyExact(payTarget.balance)})
+                    </button>
+                  )}
+                </div>
+                <label className="block text-xs font-medium text-[#5b5853]">
+                  Note
+                  <input
+                    type="text"
+                    placeholder="e.g. Zelle / Venmo / Online"
+                    value={payNote}
+                    onChange={(e) => setPayNote(e.target.value)}
+                    className="mt-1 w-full rounded-lg border border-[#e4e1da] px-3 py-2 text-sm"
+                  />
+                </label>
+              </div>
+              <div className="mt-5 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPayTarget(null)}
+                  className="rounded-lg border border-[#e4e1da] px-3 py-1.5 text-xs font-medium text-[#5b5853]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#14533c] px-4 py-1.5 text-xs font-medium text-white"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Save Payment
+                </button>
+              </div>
+            </form>
+          </div>
+        );
+      })()}
     </div>
   );
 }

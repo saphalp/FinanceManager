@@ -29,6 +29,7 @@ export interface OptimalCardPayment {
   minPayment: number;
   recommendedAmount: number;
   extraAmount: number;
+  remainingAfter?: number;
   dueDay: number;
   recommendedPayDay: number;
   daysBeforeDue: number;
@@ -36,6 +37,27 @@ export interface OptimalCardPayment {
   lowestCycleCashAfter: number;
   cashRisk: boolean;
   reason: string;
+}
+
+export interface StatementCloseEvent {
+  cardId: number;
+  cardName: string;
+  last4: string;
+  balanceBeforeInterest: number;
+  interestAdded: number;
+  balanceAfterInterest: number;
+  apr: number;
+}
+
+export interface LoggedDebtPaymentItem {
+  logId: number;
+  targetType: "card" | "auto" | "personal";
+  targetId: number;
+  targetName: string;
+  amount: number;
+  day: number;
+  dateIso: string;
+  note: string;
 }
 
 export interface CalendarDayCell {
@@ -50,10 +72,14 @@ export interface CalendarDayCell {
     minPayment: number;
     balance: number;
   }>;
+  statementCloses: StatementCloseEvent[];
   recommendedPays: OptimalCardPayment[];
+  loggedPayments: LoggedDebtPaymentItem[];
   expenses: ScheduledExpenseEvent[];
   incomes: ScheduledIncomeEvent[];
   personalDebtPayment: number;
+  personalDebtRemainingBefore: number;
+  personalDebtRemainingAfter: number;
   projectedCash: number;
 }
 
@@ -77,12 +103,17 @@ export interface PaydayWeekPlan {
   expensesBeforeNextPayday: ScheduledExpenseEvent[];
   expensesTotalBeforeNextPayday: number;
   personalDebtPayment: number;
+  personalDebtRemainingBefore: number;
+  personalDebtRemainingAfter: number;
   totalCardPayment: number;
   cashBeforePay: number;
   cashAfterPay: number;
   lowestCashUntilNextPayday: number;
   cashRisk: boolean;
   payments: PaydayCardPaymentItem[];
+  loggedPayments: LoggedDebtPaymentItem[];
+  loggedCardPayment: number;
+  loggedPersonalDebtPayment: number;
 }
 
 export interface CardPaymentPlan {
@@ -96,8 +127,11 @@ export interface CardPaymentPlan {
   upcomingExpensesTotal: number;
   totalMinimums: number;
   totalCardDebt: number;
+  statementInterestTotal: number;
   requestedCardBudget: number;
   totalCardBudget: number;
+  loggedCardTotalThisMonth: number;
+  loggedPersonalDebtThisMonth: number;
   cardBudgetAdjustedBy: number;
   personalDebtPlanned: number;
   personalDebtScheduled: number;
@@ -116,6 +150,11 @@ export interface CardPaymentPlan {
   budgetsWithDueDateCount: number;
   budgetsTotalCount: number;
   strategyUsed: DebtStrategy;
+  startingCardBalancesById: Record<number, number>;
+  endingCardBalancesById: Record<number, number>;
+  rolledCardBalancesById: Record<number, number>;
+  startingPersonalDebtBalance: number;
+  endingPersonalDebtBalance: number;
 }
 
 export interface CardPaymentPlanOptions {
@@ -123,6 +162,8 @@ export interface CardPaymentPlanOptions {
   weeklyPaycheckAmount?: number | null;
   scheduleStartDateIso?: string | null;
   openingCashOverride?: number;
+  cardBalancesOverride?: Record<number, number>;
+  personalDebtBalanceOverride?: number;
   preventNegativeCash?: boolean;
   personalDebtMonthlyBudget?: number;
   personalDebtStartYm?: string;
@@ -209,6 +250,8 @@ export function computeOptimalCardPaymentPlan(
 
   let activeStartDay = 1;
   let chainedOpeningCash: number | undefined = options?.openingCashOverride;
+  let chainedCardBalances: Record<number, number> | undefined = options?.cardBalancesOverride;
+  let chainedPersonalDebtBalance: number | undefined = options?.personalDebtBalanceOverride;
   if (scheduleStartDateIso && /^\d{4}-\d{2}-\d{2}$/.test(scheduleStartDateIso)) {
     const startYm = scheduleStartDateIso.slice(0, 7);
     const startDayNum = Number.parseInt(scheduleStartDateIso.slice(8, 10), 10);
@@ -218,11 +261,15 @@ export function computeOptimalCardPaymentPlan(
       activeStartDay = daysInMonth + 1;
     } else {
       activeStartDay = 1;
-      if (chainedOpeningCash === undefined) {
+      if (
+        chainedOpeningCash === undefined ||
+        chainedCardBalances === undefined ||
+        chainedPersonalDebtBalance === undefined
+      ) {
         const startYear = Number.parseInt(startYm.slice(0, 4), 10);
         const startMonth = Number.parseInt(startYm.slice(5, 7), 10) - 1;
         const monthsDiff = (year - startYear) * 12 + (month - startMonth);
-        if (monthsDiff >= 1 && monthsDiff <= 12) {
+        if (monthsDiff >= 1 && monthsDiff <= 36) {
           const prevDate = new Date(year, month - 1, 1);
           const prevPlan = computeOptimalCardPaymentPlan(
             state,
@@ -233,24 +280,117 @@ export function computeOptimalCardPaymentPlan(
             referenceDate,
             options
           );
-          chainedOpeningCash = prevPlan.endingCash;
+          if (chainedOpeningCash === undefined) chainedOpeningCash = prevPlan.endingCash;
+          if (chainedCardBalances === undefined) {
+            chainedCardBalances = prevPlan.rolledCardBalancesById;
+          }
+          if (chainedPersonalDebtBalance === undefined) {
+            chainedPersonalDebtBalance = prevPlan.endingPersonalDebtBalance;
+          }
         }
       }
     }
   }
 
-  const activeCards = state.creditCards.filter((c) => c.balance > 0);
+  const hasPersonalDebtLedger = state.personalDebts.some(
+    (d) => (d.direction ?? "owed_by_me") === "owed_by_me"
+  );
+  const livePersonalDebtBalance = round2(
+    state.personalDebts
+      .filter((d) => (d.direction ?? "owed_by_me") === "owed_by_me" && d.balance > 0)
+      .reduce((s, d) => s + d.balance, 0)
+  );
+  const startingPersonalDebtBalance =
+    chainedPersonalDebtBalance !== undefined
+      ? round2(Math.max(0, chainedPersonalDebtBalance))
+      : livePersonalDebtBalance;
+
+  const startingCardBalancesById: Record<number, number> = {};
+  const effectiveCards = state.creditCards.map((c) => {
+    const overridden = chainedCardBalances?.[c.id];
+    const startBal = round2(Math.max(0, overridden ?? c.balance));
+    startingCardBalancesById[c.id] = startBal;
+    return { ...c, balance: startBal };
+  });
+  const activeCards = effectiveCards.filter((c) => c.balance > 0);
   const totalCardDebt = round2(activeCards.reduce((s, c) => s + c.balance, 0));
+
+  // Collect already-logged debt payments belonging to this calendar month (only for the current/active start month onwards)
+  const loggedPaymentsThisMonth: LoggedDebtPaymentItem[] = [];
+  const loggedByDay = new Map<number, LoggedDebtPaymentItem[]>();
+  const loggedCardIdsByDay = new Map<number, Set<number>>();
+  const loggedCardByCardId = new Map<number, number>();
+  const loggedPersonalDays = new Set<number>();
+  let loggedCardTotalThisMonth = 0;
+  let loggedPersonalDebtThisMonth = 0;
+
+  if (!options?._skipNextMonthLookahead) {
+    for (const log of state.debtPaymentLogs ?? []) {
+      const explicitIso = log.note?.match(/\b(\d{4}-\d{2}-\d{2})\b/)?.[1];
+      let resolvedIso = explicitIso ?? log.paidAt.slice(0, 10);
+      if (!explicitIso && log.note) {
+        const shortMatch = log.note.match(new RegExp(`\\b${monthShort}\\s+(\\d{1,2})\\b`, "i"));
+        if (shortMatch) {
+          const parsedDay = clampDay(Number.parseInt(shortMatch[1], 10), daysInMonth);
+          resolvedIso = `${ymPrefix}-${String(parsedDay).padStart(2, "0")}`;
+        }
+      }
+      if (resolvedIso.slice(0, 7) !== ymPrefix) continue;
+      if (scheduleStartDateIso && resolvedIso < scheduleStartDateIso) continue;
+      const dayNum = clampDay(Number.parseInt(resolvedIso.slice(8, 10), 10), daysInMonth);
+      const item: LoggedDebtPaymentItem = {
+        logId: log.id,
+        targetType: log.targetType,
+        targetId: log.targetId,
+        targetName: log.targetName,
+        amount: round2(log.amount),
+        day: dayNum,
+        dateIso: resolvedIso,
+        note: log.note,
+      };
+      loggedPaymentsThisMonth.push(item);
+      const dayList = loggedByDay.get(dayNum) ?? [];
+      dayList.push(item);
+      loggedByDay.set(dayNum, dayList);
+
+      if (log.targetType === "card") {
+        loggedCardTotalThisMonth = round2(loggedCardTotalThisMonth + item.amount);
+        loggedCardByCardId.set(
+          log.targetId,
+          round2((loggedCardByCardId.get(log.targetId) ?? 0) + item.amount)
+        );
+        const idSet = loggedCardIdsByDay.get(dayNum) ?? new Set<number>();
+        idSet.add(log.targetId);
+        loggedCardIdsByDay.set(dayNum, idSet);
+      } else if (log.targetType === "personal") {
+        loggedPersonalDebtThisMonth = round2(loggedPersonalDebtThisMonth + item.amount);
+        loggedPersonalDays.add(dayNum);
+      }
+    }
+  }
+
   const totalMinimums = round2(
-    activeCards.reduce((s, c) => s + Math.min(c.balance, Math.max(0, c.minPayment)), 0)
+    activeCards.reduce(
+      (s, c) =>
+        s +
+        Math.max(
+          0,
+          round2(
+            Math.min(c.balance, Math.max(0, c.minPayment)) -
+              (loggedCardByCardId.get(c.id) ?? 0)
+          )
+        ),
+      0
+    )
   );
   const safeBudget = Math.max(0, round2(totalCardMonthlyBudget));
-  const budgetShortfall = round2(Math.max(0, totalMinimums - safeBudget));
+  const remainingMonthCardBudget = Math.max(0, round2(safeBudget - loggedCardTotalThisMonth));
+  const budgetShortfall = round2(Math.max(0, totalMinimums - remainingMonthCardBudget));
 
-  // 1. Allocate how much to pay each card
+  // 1. Allocate how much left to pay each card this month
   const minById = new Map<number, number>();
   const allocById = new Map<number, number>();
-  let remainingBudget = safeBudget;
+  let remainingBudget = remainingMonthCardBudget;
 
   // Pay minimums in priority order first (in case budget < totalMinimums)
   const sortedForPriority = [...activeCards].sort((a, b) => {
@@ -268,7 +408,13 @@ export function computeOptimalCardPaymentPlan(
   });
 
   for (const c of sortedForPriority) {
-    const reqMin = round2(Math.min(c.balance, Math.max(0, c.minPayment)));
+    const reqMin = Math.max(
+      0,
+      round2(
+        Math.min(c.balance, Math.max(0, c.minPayment)) -
+          (loggedCardByCardId.get(c.id) ?? 0)
+      )
+    );
     minById.set(c.id, reqMin);
     const paid = round2(Math.min(reqMin, remainingBudget));
     allocById.set(c.id, paid);
@@ -276,7 +422,6 @@ export function computeOptimalCardPaymentPlan(
   }
 
   // Cascade extra payments above minimums according to selected strategy
-  let unallocatedExtra = 0;
   if (remainingBudget > 0) {
     for (const c of sortedForPriority) {
       if (remainingBudget <= 0) break;
@@ -287,7 +432,6 @@ export function computeOptimalCardPaymentPlan(
       allocById.set(c.id, round2(already + add));
       remainingBudget = round2(remainingBudget - add);
     }
-    unallocatedExtra = round2(remainingBudget);
   }
 
   // 2. Collect scheduled monthly expenses (Auto Loan, Manual Budget Due Dates, Recurring Expenses)
@@ -393,6 +537,18 @@ export function computeOptimalCardPaymentPlan(
   const directDeposits = state.transactions.filter(
     (t) => t.type === "income" && isDirectDepositTransaction(t, recurringIncomeKeys)
   );
+  const refYm = `${referenceDate.getFullYear()}-${String(referenceDate.getMonth() + 1).padStart(2, "0")}`;
+  const startIsoYm = scheduleStartDateIso?.slice(0, 7);
+  const startIsoDay = scheduleStartDateIso
+    ? Number.parseInt(scheduleStartDateIso.slice(8, 10), 10)
+    : null;
+  // When starting from today's live bank balance (scheduleStartDateIso set), today's payday deposit is already inside startingLiquidCash
+  const isPaydayAlreadyInBalance = (d: number): boolean =>
+    Boolean(
+      scheduleStartDateIso &&
+        ((ymPrefix === refYm && d <= referenceDate.getDate()) ||
+          (startIsoYm && ymPrefix === startIsoYm && startIsoDay != null && d <= startIsoDay))
+    );
 
   if (paydayWeekday != null && weekdayDays.length > 0) {
     const weekdayName = new Date(year, month, weekdayDays[0]).toLocaleDateString("en-US", {
@@ -400,6 +556,7 @@ export function computeOptimalCardPaymentPlan(
     });
     if (weeklyPaycheckAmount != null) {
       for (const d of activeWeekdayDays) {
+        if (isPaydayAlreadyInBalance(d)) continue;
         scheduledIncomes.push({
           id: `inc-payday-${d}`,
           name: `${weekdayName} Payday`,
@@ -441,7 +598,7 @@ export function computeOptimalCardPaymentPlan(
             ? round2(state.paycheck.netWeekly)
             : round2(state.paycheck.netMonthly / Math.max(1, weekdayDays.length));
         for (const d of activeWeekdayDays) {
-          if (amt <= 0) continue;
+          if (amt <= 0 || isPaydayAlreadyInBalance(d)) continue;
           scheduledIncomes.push({
             id: `inc-payday-${d}`,
             name: `${weekdayName} Payday`,
@@ -466,7 +623,7 @@ export function computeOptimalCardPaymentPlan(
           parityAnchorMs = shifted.getTime();
         }
         for (const d of activeWeekdayDays) {
-          if (amt <= 0) continue;
+          if (amt <= 0 || isPaydayAlreadyInBalance(d)) continue;
           const curMs = new Date(year, month, d, 12, 0, 0).getTime();
           const weeksDiff = Math.round((curMs - parityAnchorMs) / (7 * 86_400_000));
           if (Math.abs(weeksDiff) % 2 === 0) {
@@ -480,11 +637,12 @@ export function computeOptimalCardPaymentPlan(
         }
       } else {
         const amt = avgDepAmt > 0 ? avgDepAmt : round2(state.paycheck.netMonthly);
-        if (amt > 0 && activeWeekdayDays.length > 0) {
+        const firstNewPayday = activeWeekdayDays.find((d) => !isPaydayAlreadyInBalance(d));
+        if (amt > 0 && firstNewPayday != null) {
           scheduledIncomes.push({
-            id: `inc-payday-${activeWeekdayDays[0]}`,
+            id: `inc-payday-${firstNewPayday}`,
             name: `${weekdayName} Payday`,
-            day: activeWeekdayDays[0],
+            day: firstNewPayday,
             amount: amt,
           });
         }
@@ -539,11 +697,25 @@ export function computeOptimalCardPaymentPlan(
   }
   scheduledIncomes.sort((a, b) => a.day - b.day);
 
-  // 4. Build base daily cashflow before credit card payments
-  const liveLiquidCash = round2(
-    state.bankAccounts
-      .filter((a) => a.isLiquid)
-      .reduce((sum, a) => sum + Math.max(0, a.balance), 0)
+  // 4. Build base daily cashflow before credit card payments (checking & cash only; exclude savings/investments)
+  const unsettledManualCheckingOutflow = round2(
+    state.transactions
+      .filter((tx) => {
+        if (tx.type !== "payment") return false;
+        if (tx.notes === "Synced" || tx.notes === "Synced (Pending)") return false;
+        if (tx.cardId != null) return false;
+        if (scheduleStartDateIso && tx.date < scheduleStartDateIso) return false;
+        return true;
+      })
+      .reduce((sum, tx) => sum + Math.max(0, tx.amount), 0)
+  );
+  const liveLiquidCash = Math.max(
+    0,
+    round2(
+      state.bankAccounts
+        .filter((a) => a.isLiquid && a.accountType !== "savings" && a.accountType !== "investment")
+        .reduce((sum, a) => sum + Math.max(0, a.balance), 0) - unsettledManualCheckingOutflow
+    )
   );
   const startingLiquidCash =
     chainedOpeningCash !== undefined ? round2(chainedOpeningCash) : liveLiquidCash;
@@ -641,21 +813,28 @@ export function computeOptimalCardPaymentPlan(
   let personalDebtPlanned = 0;
   let personalDebtScheduled = 0;
   let personalDebtDay: number | null = null;
-  if (personalDebtMonthlyBudget > 0 && ymPrefix >= personalDebtStartYm) {
+  const remainingPersonalBudget = Math.max(
+    0,
+    round2(personalDebtMonthlyBudget - loggedPersonalDebtThisMonth)
+  );
+  const personalDebtCap = hasPersonalDebtLedger
+    ? Math.min(remainingPersonalBudget, startingPersonalDebtBalance)
+    : remainingPersonalBudget;
+  if (personalDebtCap > 0 && ymPrefix >= personalDebtStartYm) {
     const finalPayDay =
       scheduledIncomes.length > 0
         ? scheduledIncomes[scheduledIncomes.length - 1].day
         : activeWeekdayDays.length > 0
         ? activeWeekdayDays[activeWeekdayDays.length - 1]
         : null;
-    if (finalPayDay != null && finalPayDay >= activeStartDay) {
-      personalDebtPlanned = personalDebtMonthlyBudget;
+    if (finalPayDay != null && finalPayDay >= activeStartDay && !loggedPersonalDays.has(finalPayDay)) {
+      personalDebtPlanned = round2(personalDebtCap);
       personalDebtDay = finalPayDay;
       const availableForPersonal = preventNegativeCash
         ? getMaxPayableOnDay(finalPayDay, 0)
-        : personalDebtMonthlyBudget;
+        : personalDebtPlanned;
       personalDebtScheduled = round2(
-        Math.min(personalDebtMonthlyBudget, availableForPersonal)
+        Math.min(personalDebtPlanned, availableForPersonal)
       );
       if (personalDebtScheduled > 0) {
         personalDebtByDay[finalPayDay] = personalDebtScheduled;
@@ -665,6 +844,9 @@ export function computeOptimalCardPaymentPlan(
   const personalDebtAdjustedBy = round2(
     Math.max(0, personalDebtPlanned - personalDebtScheduled)
   );
+  const endingPersonalDebtBalance = hasPersonalDebtLedger
+    ? round2(Math.max(0, startingPersonalDebtBalance - personalDebtScheduled))
+    : startingPersonalDebtBalance;
 
   // 5. Schedule card payments (Weekly Payday mode when paydayWeekday != null, else single optimal date per card)
   const cardsToSchedule = [...activeCards].sort(
@@ -675,9 +857,17 @@ export function computeOptimalCardPaymentPlan(
   const cardPayments: OptimalCardPayment[] = [];
   const paysByDay = new Map<number, OptimalCardPayment[]>();
   const paydaySchedule: PaydayWeekPlan[] = [];
+  const statementClosesByDay = new Map<number, StatementCloseEvent[]>();
+  const cardDuesByDay = new Map<
+    number,
+    Array<{ cardId: number; cardName: string; last4: string; minPayment: number; balance: number }>
+  >();
+  const endingCardBalancesById: Record<number, number> = {};
+  const rolledCardBalancesById: Record<number, number> = {};
+  let statementInterestTotal = 0;
 
   if (paydayWeekday != null && activeWeekdayDays.length > 0) {
-    // 5A. Assign each card's required minimum to a safe payday weekday on or before its due date
+    // 5A. Assign each card's required minimum to the EARLIEST safe payday weekday on or before its due date
     const minSlotByDay = new Map<number, Map<number, number>>();
     for (const d of activeWeekdayDays) minSlotByDay.set(d, new Map());
     const minAssignedDayByCard = new Map<number, number>();
@@ -686,60 +876,46 @@ export function computeOptimalCardPaymentPlan(
     for (const card of cardsToSchedule) {
       const dueDay = clampDay(card.dueDay, daysInMonth);
       const minReq = round2(Math.min(allocById.get(card.id) ?? 0, minById.get(card.id) ?? 0));
+      const openDaysForCard = activeWeekdayDays.filter(
+        (d) => !loggedCardIdsByDay.get(d)?.has(card.id)
+      );
       if (minReq <= 0) {
-        const eligible = activeWeekdayDays.filter((d) => d <= dueDay);
+        const eligible = openDaysForCard.filter((d) => d <= dueDay);
         minAssignedDayByCard.set(
           card.id,
-          eligible.length > 0 ? eligible[eligible.length - 1] : activeWeekdayDays[0]
+          eligible.length > 0 ? eligible[0] : (openDaysForCard[0] ?? activeWeekdayDays[0])
         );
         continue;
       }
+      if (openDaysForCard.length === 0) {
+        minAssignedDayByCard.set(card.id, activeWeekdayDays[0]);
+        continue;
+      }
 
-      const eligible = activeWeekdayDays.filter((d) => d <= dueDay);
-      const candidateDays = eligible.length > 0 ? eligible : [activeWeekdayDays[0]];
+      const eligible = openDaysForCard.filter((d) => d <= dueDay);
+      const candidateDays = eligible.length > 0 ? eligible : [openDaysForCard[0]];
 
       if (preventNegativeCash) {
         const affordableSingle = candidateDays.filter(
           (d) => getMaxPayableOnDay(d, 0) >= minReq - 0.005
         );
         if (affordableSingle.length > 0) {
-          let bestThu = affordableSingle[0];
-          let bestScore = -Infinity;
-          for (const d of affordableSingle) {
-            const curve = computeCashCurve(d, minReq);
-            let minCycleAfter = curve[d];
-            for (let k = d; k <= daysInMonth; k++) {
-              if (curve[k] < minCycleAfter) minCycleAfter = curve[k];
-            }
-            const leadDays = dueDay - d;
-            let score = 0;
-            if (minCycleAfter < SAFETY_BUFFER) {
-              score -= 50_000 + (SAFETY_BUFFER - minCycleAfter) * 5;
-            } else {
-              score += Math.min(2000, minCycleAfter * 0.25);
-            }
-            if (leadDays >= 2 && leadDays <= 8) score += 1_500;
-            else if (leadDays > 8) score += Math.max(0, 900 - (leadDays - 8) * 60);
-            else if (leadDays < 0) score -= 2_000;
-            if (expenseByDay[d] > 0) score -= 1_200;
-            if (incomeByDay[d] > 0) score += 450;
-
-            if (score > bestScore) {
-              bestScore = score;
-              bestThu = d;
-            }
-          }
+          const affordableWithCushion = affordableSingle.filter(
+            (d) => getMaxPayableOnDay(d, SAFETY_BUFFER) >= minReq - 0.005
+          );
+          const bestThu =
+            affordableWithCushion.length > 0 ? affordableWithCushion[0] : affordableSingle[0];
           const dayMap = minSlotByDay.get(bestThu)!;
           dayMap.set(card.id, round2((dayMap.get(card.id) ?? 0) + minReq));
           cardPayByDay[bestThu] = round2(cardPayByDay[bestThu] + minReq);
           minAssignedDayByCard.set(card.id, bestThu);
           totalAssignedMins = round2(totalAssignedMins + minReq);
         } else {
-          // Split/defer minimum across safe Thursdays (due-date Thursdays first, then later Thursdays) without going negative
+          // Split/defer minimum across safe open Thursdays (due-date Thursdays first, then later Thursdays) without going negative
           let remMin = minReq;
           const orderedDays = [
             ...candidateDays,
-            ...activeWeekdayDays.filter((d) => !candidateDays.includes(d)),
+            ...openDaysForCard.filter((d) => !candidateDays.includes(d)),
           ];
           for (const d of orderedDays) {
             if (remMin <= 0.005) break;
@@ -761,35 +937,7 @@ export function computeOptimalCardPaymentPlan(
           }
         }
       } else {
-        let bestThu = candidateDays[0];
-        let bestScore = -Infinity;
-        for (const d of candidateDays) {
-          const curve = computeCashCurve(d, minReq);
-          let minCycleAfter = curve[d];
-          for (let k = d; k <= daysInMonth; k++) {
-            if (curve[k] < minCycleAfter) minCycleAfter = curve[k];
-          }
-          const leadDays = dueDay - d;
-          let score = 0;
-          if (minCycleAfter < 0) {
-            score -= 1_000_000 + Math.abs(minCycleAfter) * 10;
-          } else if (minCycleAfter < SAFETY_BUFFER) {
-            score -= 50_000 + (SAFETY_BUFFER - minCycleAfter) * 5;
-          } else {
-            score += Math.min(2000, minCycleAfter * 0.25);
-          }
-          if (leadDays >= 2 && leadDays <= 8) score += 1_500;
-          else if (leadDays > 8) score += Math.max(0, 900 - (leadDays - 8) * 60);
-          else if (leadDays < 0) score -= 2_000;
-          if (expenseByDay[d] > 0) score -= 1_200;
-          if (incomeByDay[d] > 0) score += 450;
-
-          if (score > bestScore) {
-            bestScore = score;
-            bestThu = d;
-          }
-        }
-
+        const bestThu = candidateDays[0];
         const dayMap = minSlotByDay.get(bestThu)!;
         dayMap.set(card.id, round2((dayMap.get(card.id) ?? 0) + minReq));
         cardPayByDay[bestThu] = round2(cardPayByDay[bestThu] + minReq);
@@ -798,28 +946,48 @@ export function computeOptimalCardPaymentPlan(
       }
     }
 
-    // 5B. Distribute extra debt paydown budget across EVERY active payday weekday in the month
-    const totalAllocated = round2(
-      Array.from(allocById.values()).reduce((s, v) => s + v, 0)
+    // 5B. Front-load remaining extra debt paydown budget chronologically (earliest open payday first) to minimize interest and pay cards off ASAP
+    const maxPayableWithPotentialInterest = round2(
+      Math.min(
+        remainingMonthCardBudget,
+        effectiveCards.reduce((s, c) => {
+          const stmtDay = clampDay(c.statementDay || 20, daysInMonth);
+          const estInt =
+            stmtDay >= activeStartDay && c.balance > 0 && c.apr > 0
+              ? round2((c.balance * (c.apr / 100)) / 12)
+              : 0;
+          return s + c.balance + estInt;
+        }, 0)
+      )
     );
-    let remainingExtraToDistribute = round2(Math.max(0, totalAllocated - totalAssignedMins));
+    let remainingExtraToDistribute = round2(
+      Math.max(0, maxPayableWithPotentialInterest - totalAssignedMins)
+    );
     const extraAmtByDay = new Map<number, number>();
     for (const d of activeWeekdayDays) extraAmtByDay.set(d, 0);
 
-    const getDayTotal = (d: number): number => {
-      const mins = Array.from(minSlotByDay.get(d)?.values() ?? []).reduce((s, v) => s + v, 0);
-      return round2(mins + (extraAmtByDay.get(d) ?? 0));
+    const getUnloggedCardRoomOnDay = (d: number): number => {
+      const loggedOnDay = loggedCardIdsByDay.get(d);
+      return round2(
+        effectiveCards.reduce((sum, c) => {
+          if (loggedOnDay?.has(c.id)) return sum;
+          const stmtDay = clampDay(c.statementDay || 20, daysInMonth);
+          const estInt =
+            stmtDay >= activeStartDay && c.balance > 0 && c.apr > 0
+              ? round2((c.balance * (c.apr / 100)) / 12)
+              : 0;
+          return sum + c.balance + estInt;
+        }, 0)
+      );
     };
 
-    const targetWeeklyTotal = round2(totalAllocated / activeWeekdayDays.length);
-
-    // Pass 1: Aim for an even weekly target on each payday preserving the $250 cushion
+    // Pass 1: Allocate extra chronologically on the earliest open Thursdays while keeping $250 safety buffer
     for (const d of activeWeekdayDays) {
-      if (remainingExtraToDistribute <= 0) break;
-      const desired = Math.max(0, round2(targetWeeklyTotal - getDayTotal(d)));
-      if (desired <= 0) continue;
+      if (remainingExtraToDistribute <= 0.01) break;
+      const openRoom = getUnloggedCardRoomOnDay(d);
+      if (openRoom <= 0.01) continue;
       const headroom = getMaxPayableOnDay(d, SAFETY_BUFFER);
-      const add = round2(Math.min(remainingExtraToDistribute, desired, headroom));
+      const add = round2(Math.min(remainingExtraToDistribute, headroom, openRoom));
       if (add > 0) {
         extraAmtByDay.set(d, round2((extraAmtByDay.get(d) ?? 0) + add));
         cardPayByDay[d] = round2(cardPayByDay[d] + add);
@@ -827,236 +995,286 @@ export function computeOptimalCardPaymentPlan(
       }
     }
 
-    // Pass 2: Allocate any remaining extra to paydays with remaining $250-cushion headroom (least loaded first)
-    let guard = 0;
-    while (remainingExtraToDistribute > 0.01 && guard < 40) {
-      guard++;
-      const withHeadroom = activeWeekdayDays
-        .map((d) => ({ d, total: getDayTotal(d), headroom: getMaxPayableOnDay(d, SAFETY_BUFFER) }))
-        .filter((x) => x.headroom > 0.01)
-        .sort((a, b) => a.total - b.total || a.d - b.d);
-      if (withHeadroom.length === 0) break;
-
-      const pick = withHeadroom[0];
-      const step = round2(
-        Math.min(
-          remainingExtraToDistribute,
-          pick.headroom,
-          Math.max(10, round2(remainingExtraToDistribute / withHeadroom.length))
-        )
-      );
-      if (step <= 0) break;
-      extraAmtByDay.set(pick.d, round2((extraAmtByDay.get(pick.d) ?? 0) + step));
-      cardPayByDay[pick.d] = round2(cardPayByDay[pick.d] + step);
-      remainingExtraToDistribute = round2(remainingExtraToDistribute - step);
-    }
-
-    // Pass 3: Use remaining non-negative cash above $0 floor (never go negative when preventNegativeCash is true)
-    if (remainingExtraToDistribute > 0.01 && preventNegativeCash) {
-      let zeroFloorGuard = 0;
-      while (remainingExtraToDistribute > 0.01 && zeroFloorGuard < 40) {
-        zeroFloorGuard++;
-        const withCash = activeWeekdayDays
-          .map((d) => ({ d, total: getDayTotal(d), headroom: getMaxPayableOnDay(d, 0) }))
-          .filter((x) => x.headroom > 0.01)
-          .sort((a, b) => a.total - b.total || a.d - b.d);
-        if (withCash.length === 0) break;
-
-        const pick = withCash[0];
-        const step = round2(
-          Math.min(
-            remainingExtraToDistribute,
-            pick.headroom,
-            Math.max(10, round2(remainingExtraToDistribute / withCash.length))
-          )
-        );
-        if (step <= 0) break;
-        extraAmtByDay.set(pick.d, round2((extraAmtByDay.get(pick.d) ?? 0) + step));
-        cardPayByDay[pick.d] = round2(cardPayByDay[pick.d] + step);
-        remainingExtraToDistribute = round2(remainingExtraToDistribute - step);
-      }
-    } else if (remainingExtraToDistribute > 0.01 && !preventNegativeCash) {
-      const sortedByLoad = [...activeWeekdayDays].sort((a, b) => getDayTotal(a) - getDayTotal(b) || a - b);
-      let idx = 0;
-      while (remainingExtraToDistribute > 0.01 && idx < sortedByLoad.length * 4) {
-        const d = sortedByLoad[idx % sortedByLoad.length];
-        const remainingSlots = Math.max(1, sortedByLoad.length - (idx % sortedByLoad.length));
-        const add =
-          idx >= sortedByLoad.length - 1 && remainingExtraToDistribute <= 0.05
-            ? remainingExtraToDistribute
-            : round2(Math.min(remainingExtraToDistribute, remainingExtraToDistribute / remainingSlots));
+    // Pass 2: Allocate remaining extra chronologically above $0 floor (never go negative when preventNegativeCash is true)
+    if (remainingExtraToDistribute > 0.01) {
+      for (const d of activeWeekdayDays) {
+        if (remainingExtraToDistribute <= 0.01) break;
+        const openRoom = getUnloggedCardRoomOnDay(d);
+        if (openRoom <= 0.01) continue;
+        const headroom = preventNegativeCash
+          ? getMaxPayableOnDay(d, 0)
+          : remainingExtraToDistribute;
+        const add = round2(Math.min(remainingExtraToDistribute, headroom, openRoom));
         if (add > 0) {
           extraAmtByDay.set(d, round2((extraAmtByDay.get(d) ?? 0) + add));
           cardPayByDay[d] = round2(cardPayByDay[d] + add);
           remainingExtraToDistribute = round2(remainingExtraToDistribute - add);
         }
-        idx++;
       }
     }
 
-    // 5C. Assign each Thursday's extra budget across cards in strategy priority order (cascading when a card hits $0)
+    // 5C. Walk days 1..daysInMonth chronologically:
+    // apply payments on paydays, accrue monthly APR statement interest on each card's statementDay, and snapshot due dates.
     const remBalByCard = new Map<number, number>(
-      activeCards.map((c) => [c.id, round2(c.balance)])
+      effectiveCards.map((c) => [c.id, round2(c.balance)])
     );
     const totalScheduledByCard = new Map<number, number>();
     const minScheduledByCard = new Map<number, number>();
     const extraScheduledByCard = new Map<number, number>();
     const scheduleNotesByCard = new Map<number, string[]>();
     const firstPayDayByCard = new Map<number, number>();
+    const activeWeekdaySet = new Set(activeWeekdayDays);
+    const rawPaydayEntries: Array<{
+      day: number;
+      nextPayday: number;
+      dayTotalPaid: number;
+      dayPayments: PaydayCardPaymentItem[];
+      calPayItems: OptimalCardPayment[];
+    }> = [];
+
+    for (let d = 1; d <= daysInMonth; d++) {
+      if (activeWeekdaySet.has(d)) {
+        const idxInWeekdays = activeWeekdayDays.indexOf(d);
+        const nextPayday =
+          idxInWeekdays >= 0 && idxInWeekdays + 1 < activeWeekdayDays.length
+            ? activeWeekdayDays[idxInWeekdays + 1]
+            : daysInMonth + 1;
+        const minMap = minSlotByDay.get(d)!;
+        let extraPool = round2(extraAmtByDay.get(d) ?? 0);
+        const perCardOnDay = new Map<number, { minPortion: number; extraPortion: number }>();
+
+        for (const c of sortedForPriority) {
+          const m = round2(minMap.get(c.id) ?? 0);
+          if (m > 0) {
+            const curRem = remBalByCard.get(c.id) ?? 0;
+            const appliedMin = round2(Math.min(m, curRem));
+            if (appliedMin > 0) {
+              remBalByCard.set(c.id, round2(curRem - appliedMin));
+              perCardOnDay.set(c.id, { minPortion: appliedMin, extraPortion: 0 });
+            }
+          }
+        }
+
+        if (extraPool > 0) {
+          const loggedOnDay = loggedCardIdsByDay.get(d);
+          for (const c of sortedForPriority) {
+            if (extraPool <= 0.005) break;
+            if (loggedOnDay?.has(c.id)) continue;
+            const curRem = remBalByCard.get(c.id) ?? 0;
+            if (curRem <= 0) continue;
+            const add = round2(Math.min(curRem, extraPool));
+            if (add > 0) {
+              remBalByCard.set(c.id, round2(curRem - add));
+              extraPool = round2(extraPool - add);
+              const existing = perCardOnDay.get(c.id) ?? { minPortion: 0, extraPortion: 0 };
+              perCardOnDay.set(c.id, {
+                minPortion: existing.minPortion,
+                extraPortion: round2(existing.extraPortion + add),
+              });
+            }
+          }
+        }
+
+        const dayPayments: PaydayCardPaymentItem[] = [];
+        const calPayItems: OptimalCardPayment[] = [];
+        let dayTotalPaid = 0;
+
+        for (const c of sortedForPriority) {
+          const entry = perCardOnDay.get(c.id);
+          if (!entry) continue;
+          const amt = round2(entry.minPortion + entry.extraPortion);
+          if (amt <= 0) continue;
+          dayTotalPaid = round2(dayTotalPaid + amt);
+
+          const dueDay = clampDay(c.dueDay, daysInMonth);
+          const remAfter = round2(remBalByCard.get(c.id) ?? 0);
+          const balBeforePay = round2(remAfter + amt);
+
+          dayPayments.push({
+            cardId: c.id,
+            cardName: c.name,
+            last4: c.last4,
+            amount: amt,
+            minPortion: entry.minPortion,
+            extraPortion: entry.extraPortion,
+            remainingAfter: remAfter,
+            dueDay,
+            coversDueSoon: dueDay >= d && dueDay < nextPayday,
+          });
+
+          totalScheduledByCard.set(c.id, round2((totalScheduledByCard.get(c.id) ?? 0) + amt));
+          minScheduledByCard.set(
+            c.id,
+            round2((minScheduledByCard.get(c.id) ?? 0) + entry.minPortion)
+          );
+          extraScheduledByCard.set(
+            c.id,
+            round2((extraScheduledByCard.get(c.id) ?? 0) + entry.extraPortion)
+          );
+          if (!firstPayDayByCard.has(c.id)) {
+            firstPayDayByCard.set(c.id, d);
+          }
+          const notes = scheduleNotesByCard.get(c.id) ?? [];
+          notes.push(`${formatDayShort(monthShort, d)} (${fmtShortCurrency(amt)})`);
+          scheduleNotesByCard.set(c.id, notes);
+
+          calPayItems.push({
+            cardId: c.id,
+            cardName: c.name,
+            last4: c.last4,
+            balance: balBeforePay,
+            apr: c.apr,
+            utilizationPct:
+              c.creditLimit > 0 ? round2((balBeforePay / c.creditLimit) * 100) : 0,
+            minPayment: entry.minPortion,
+            recommendedAmount: amt,
+            extraAmount: entry.extraPortion,
+            remainingAfter: remAfter,
+            dueDay,
+            recommendedPayDay: d,
+            daysBeforeDue: dueDay - d,
+            projectedCashAfterPay: 0,
+            lowestCycleCashAfter: 0,
+            cashRisk: false,
+            reason:
+              entry.minPortion > 0 && entry.extraPortion > 0
+                ? `Payday installment: $${entry.minPortion.toFixed(0)} min + $${entry.extraPortion.toFixed(0)} extra · bal after $${remAfter.toLocaleString("en-US")}`
+                : entry.minPortion > 0
+                ? `Covers minimum due (Day ${dueDay}) · bal after $${remAfter.toLocaleString("en-US")}`
+                : `Extra paydown (${strategy}) · bal after $${remAfter.toLocaleString("en-US")}`,
+          });
+        }
+
+        // Synchronize actual cash deduction on day d in case cards hit $0 before using full slot
+        cardPayByDay[d] = dayTotalPaid;
+        rawPaydayEntries.push({
+          day: d,
+          nextPayday,
+          dayTotalPaid,
+          dayPayments,
+          calPayItems,
+        });
+      }
+
+      // Statement cycle closing interest (accrues at end of card's statementDay on remaining unpaid balance)
+      if (d >= activeStartDay) {
+        for (const c of effectiveCards) {
+          const stmtDay = clampDay(c.statementDay || 20, daysInMonth);
+          if (stmtDay !== d) continue;
+          const balBeforeInterest = round2(remBalByCard.get(c.id) ?? 0);
+          if (balBeforeInterest > 0 && c.apr > 0) {
+            const interestAdded = round2((balBeforeInterest * (c.apr / 100)) / 12);
+            const balanceAfterInterest = round2(balBeforeInterest + interestAdded);
+            remBalByCard.set(c.id, balanceAfterInterest);
+            statementInterestTotal = round2(statementInterestTotal + interestAdded);
+            const list = statementClosesByDay.get(d) ?? [];
+            list.push({
+              cardId: c.id,
+              cardName: c.name,
+              last4: c.last4,
+              balanceBeforeInterest: balBeforeInterest,
+              interestAdded,
+              balanceAfterInterest,
+              apr: c.apr,
+            });
+            statementClosesByDay.set(d, list);
+          }
+        }
+      }
+
+      // Snapshot card due-date remaining balances as of dueDay
+      for (const c of activeCards) {
+        const dd = clampDay(c.dueDay, daysInMonth);
+        if (dd !== d) continue;
+        const list = cardDuesByDay.get(dd) ?? [];
+        const remOnDue = round2(remBalByCard.get(c.id) ?? 0);
+        list.push({
+          cardId: c.id,
+          cardName: c.name,
+          last4: c.last4,
+          minPayment: round2(Math.min(c.balance, Math.max(0, c.minPayment))),
+          balance: remOnDue,
+        });
+        cardDuesByDay.set(dd, list);
+      }
+    }
 
     const finalCurvePreview = computeCashCurve();
-
-    for (let i = 0; i < activeWeekdayDays.length; i++) {
-      const d = activeWeekdayDays[i];
-      const nextPayday = i + 1 < activeWeekdayDays.length ? activeWeekdayDays[i + 1] : daysInMonth + 1;
-      const minMap = minSlotByDay.get(d)!;
-      let extraPool = round2(extraAmtByDay.get(d) ?? 0);
-
-      const perCardOnDay = new Map<number, { minPortion: number; extraPortion: number }>();
-
-      for (const c of sortedForPriority) {
-        const m = round2(minMap.get(c.id) ?? 0);
-        if (m > 0) {
-          const curRem = remBalByCard.get(c.id) ?? 0;
-          const appliedMin = round2(Math.min(m, curRem));
-          if (appliedMin > 0) {
-            remBalByCard.set(c.id, round2(curRem - appliedMin));
-            perCardOnDay.set(c.id, { minPortion: appliedMin, extraPortion: 0 });
-          }
-        }
-      }
-
-      if (extraPool > 0) {
-        for (const c of sortedForPriority) {
-          if (extraPool <= 0.005) break;
-          const curRem = remBalByCard.get(c.id) ?? 0;
-          if (curRem <= 0) continue;
-          const add = round2(Math.min(curRem, extraPool));
-          if (add > 0) {
-            remBalByCard.set(c.id, round2(curRem - add));
-            extraPool = round2(extraPool - add);
-            const existing = perCardOnDay.get(c.id) ?? { minPortion: 0, extraPortion: 0 };
-            perCardOnDay.set(c.id, {
-              minPortion: existing.minPortion,
-              extraPortion: round2(existing.extraPortion + add),
-            });
-          }
-        }
-      }
-
-      const dayPayments: PaydayCardPaymentItem[] = [];
-      const calPayItems: OptimalCardPayment[] = [];
-      let dayTotalPaid = 0;
-
-      for (const c of sortedForPriority) {
-        const entry = perCardOnDay.get(c.id);
-        if (!entry) continue;
-        const amt = round2(entry.minPortion + entry.extraPortion);
-        if (amt <= 0) continue;
-        dayTotalPaid = round2(dayTotalPaid + amt);
-
-        const dueDay = clampDay(c.dueDay, daysInMonth);
-        const remAfter = round2(remBalByCard.get(c.id) ?? 0);
-        dayPayments.push({
-          cardId: c.id,
-          cardName: c.name,
-          last4: c.last4,
-          amount: amt,
-          minPortion: entry.minPortion,
-          extraPortion: entry.extraPortion,
-          remainingAfter: remAfter,
-          dueDay,
-          coversDueSoon: dueDay >= d && dueDay < nextPayday,
-        });
-
-        totalScheduledByCard.set(c.id, round2((totalScheduledByCard.get(c.id) ?? 0) + amt));
-        minScheduledByCard.set(
-          c.id,
-          round2((minScheduledByCard.get(c.id) ?? 0) + entry.minPortion)
-        );
-        extraScheduledByCard.set(
-          c.id,
-          round2((extraScheduledByCard.get(c.id) ?? 0) + entry.extraPortion)
-        );
-        if (!firstPayDayByCard.has(c.id)) {
-          firstPayDayByCard.set(c.id, d);
-        }
-        const notes = scheduleNotesByCard.get(c.id) ?? [];
-        notes.push(`${formatDayShort(monthShort, d)} (${fmtShortCurrency(amt)})`);
-        scheduleNotesByCard.set(c.id, notes);
-
-        const cashAfterDay = finalCurvePreview[d] ?? startingLiquidCash;
-        let minUntilNext = cashAfterDay;
-        for (let k = d; k < nextPayday && k <= daysInMonth; k++) {
-          if (finalCurvePreview[k] < minUntilNext) minUntilNext = finalCurvePreview[k];
-        }
-        calPayItems.push({
-          cardId: c.id,
-          cardName: c.name,
-          last4: c.last4,
-          balance: c.balance,
-          apr: c.apr,
-          utilizationPct:
-            c.creditLimit > 0 ? round2((c.balance / c.creditLimit) * 100) : 0,
-          minPayment: entry.minPortion,
-          recommendedAmount: amt,
-          extraAmount: entry.extraPortion,
-          dueDay,
-          recommendedPayDay: d,
-          daysBeforeDue: dueDay - d,
-          projectedCashAfterPay: round2(cashAfterDay),
-          lowestCycleCashAfter: round2(minUntilNext),
-          cashRisk: minUntilNext < 0,
-          reason:
-            entry.minPortion > 0 && entry.extraPortion > 0
-              ? `Payday installment: $${entry.minPortion.toFixed(0)} min + $${entry.extraPortion.toFixed(0)} extra · bal after $${remAfter.toLocaleString("en-US")}`
-              : entry.minPortion > 0
-              ? `Covers minimum due (Day ${dueDay}) · bal after $${remAfter.toLocaleString("en-US")}`
-              : `Extra paydown (${strategy}) · bal after $${remAfter.toLocaleString("en-US")}`,
-        });
-      }
-
-      if (calPayItems.length > 0) {
-        paysByDay.set(d, calPayItems);
-      }
-
-      const expensesWindow = scheduledExpenses.filter(
-        (ex) => ex.day >= d && ex.day < nextPayday
-      );
-      const expensesTotalWindow = round2(
-        expensesWindow.reduce((s, ex) => s + ex.amount, 0)
-      );
-      const cashAfterPay = round2(finalCurvePreview[d] ?? startingLiquidCash);
-      const personalOnDay = round2(personalDebtByDay[d] ?? 0);
-      const cashBeforePay = round2(cashAfterPay + dayTotalPaid + personalOnDay);
-      let lowestCashUntilNextPayday = cashAfterPay;
-      for (let k = d; k < nextPayday && k <= daysInMonth; k++) {
+    for (const raw of rawPaydayEntries) {
+      const cashAfterDay = round2(finalCurvePreview[raw.day] ?? startingLiquidCash);
+      let lowestCashUntilNextPayday = cashAfterDay;
+      for (let k = raw.day; k < raw.nextPayday && k <= daysInMonth; k++) {
         if (finalCurvePreview[k] < lowestCashUntilNextPayday) {
           lowestCashUntilNextPayday = finalCurvePreview[k];
         }
       }
+      for (const item of raw.calPayItems) {
+        item.projectedCashAfterPay = cashAfterDay;
+        item.lowestCycleCashAfter = round2(lowestCashUntilNextPayday);
+        item.cashRisk = lowestCashUntilNextPayday < 0;
+      }
+      if (raw.calPayItems.length > 0) {
+        paysByDay.set(raw.day, raw.calPayItems);
+      }
 
-      const dowLabel = new Date(year, month, d).toLocaleDateString("en-US", {
+      const expensesWindow = scheduledExpenses.filter(
+        (ex) => ex.day >= raw.day && ex.day < raw.nextPayday
+      );
+      const expensesTotalWindow = round2(
+        expensesWindow.reduce((s, ex) => s + ex.amount, 0)
+      );
+      const personalOnDay = round2(personalDebtByDay[raw.day] ?? 0);
+      let personalPaidPrior = 0;
+      for (let k = 1; k < raw.day; k++) {
+        personalPaidPrior += personalDebtByDay[k] ?? 0;
+      }
+      const personalRemBefore = round2(Math.max(0, startingPersonalDebtBalance - personalPaidPrior));
+      const personalRemAfter = round2(Math.max(0, personalRemBefore - personalOnDay));
+      const cashBeforePay = round2(cashAfterDay + raw.dayTotalPaid + personalOnDay);
+      const dowLabel = new Date(year, month, raw.day).toLocaleDateString("en-US", {
         weekday: "short",
         month: "short",
         day: "numeric",
       });
 
+      const dayLogged = loggedByDay.get(raw.day) ?? [];
+      const dayLoggedCard = round2(
+        dayLogged
+          .filter((l) => l.targetType === "card")
+          .reduce((s, l) => s + l.amount, 0)
+      );
+      const dayLoggedPersonal = round2(
+        dayLogged
+          .filter((l) => l.targetType === "personal")
+          .reduce((s, l) => s + l.amount, 0)
+      );
+
       paydaySchedule.push({
-        day: d,
-        dateIso: `${ymPrefix}-${String(d).padStart(2, "0")}`,
+        day: raw.day,
+        dateIso: `${ymPrefix}-${String(raw.day).padStart(2, "0")}`,
         label: dowLabel,
-        paycheckInflow: round2(incomeByDay[d] ?? 0),
+        paycheckInflow: round2(incomeByDay[raw.day] ?? 0),
         expensesBeforeNextPayday: expensesWindow,
         expensesTotalBeforeNextPayday: expensesTotalWindow,
         personalDebtPayment: personalOnDay,
-        totalCardPayment: dayTotalPaid,
+        personalDebtRemainingBefore: personalRemBefore,
+        personalDebtRemainingAfter: personalRemAfter,
+        totalCardPayment: raw.dayTotalPaid,
         cashBeforePay,
-        cashAfterPay,
+        cashAfterPay: cashAfterDay,
         lowestCashUntilNextPayday: round2(lowestCashUntilNextPayday),
         cashRisk: lowestCashUntilNextPayday < 0,
-        payments: dayPayments,
+        payments: raw.dayPayments,
+        loggedPayments: dayLogged,
+        loggedCardPayment: dayLoggedCard,
+        loggedPersonalDebtPayment: dayLoggedPersonal,
       });
+    }
+
+    for (const c of effectiveCards) {
+      const endBal = round2(remBalByCard.get(c.id) ?? 0);
+      endingCardBalancesById[c.id] = endBal;
+      rolledCardBalancesById[c.id] = endBal;
     }
 
     // Build per-card monthly summary rows
@@ -1099,6 +1317,7 @@ export function computeOptimalCardPaymentPlan(
         minPayment: minReq,
         recommendedAmount,
         extraAmount,
+        remainingAfter: endingCardBalancesById[card.id] ?? 0,
         dueDay,
         recommendedPayDay: primaryPayDay,
         daysBeforeDue: dueDay - primaryPayDay,
@@ -1241,6 +1460,7 @@ export function computeOptimalCardPaymentPlan(
         minPayment: minReq,
         recommendedAmount,
         extraAmount,
+        remainingAfter: endingCardBalancesById[card.id] ?? 0,
         dueDay,
         recommendedPayDay: bestDay,
         daysBeforeDue,
@@ -1257,6 +1477,68 @@ export function computeOptimalCardPaymentPlan(
       list.push(p);
       paysByDay.set(p.recommendedPayDay, list);
     }
+
+    // Chronological daily walk for non-weekday mode: apply payments & accrue statement interest on statementDay
+    const autoRemBal = new Map<number, number>(
+      effectiveCards.map((c) => [c.id, round2(c.balance)])
+    );
+    for (let d = 1; d <= daysInMonth; d++) {
+      const dayPays = paysByDay.get(d);
+      if (dayPays) {
+        for (const p of dayPays) {
+          const cur = autoRemBal.get(p.cardId) ?? 0;
+          const after = round2(Math.max(0, cur - p.recommendedAmount));
+          p.balance = cur;
+          p.remainingAfter = after;
+          autoRemBal.set(p.cardId, after);
+        }
+      }
+      if (d >= activeStartDay) {
+        for (const c of effectiveCards) {
+          const stmtDay = clampDay(c.statementDay || 20, daysInMonth);
+          if (stmtDay !== d) continue;
+          const balBeforeInterest = round2(autoRemBal.get(c.id) ?? 0);
+          if (balBeforeInterest > 0 && c.apr > 0) {
+            const interestAdded = round2((balBeforeInterest * (c.apr / 100)) / 12);
+            const balanceAfterInterest = round2(balBeforeInterest + interestAdded);
+            autoRemBal.set(c.id, balanceAfterInterest);
+            statementInterestTotal = round2(statementInterestTotal + interestAdded);
+            const list = statementClosesByDay.get(d) ?? [];
+            list.push({
+              cardId: c.id,
+              cardName: c.name,
+              last4: c.last4,
+              balanceBeforeInterest: balBeforeInterest,
+              interestAdded,
+              balanceAfterInterest,
+              apr: c.apr,
+            });
+            statementClosesByDay.set(d, list);
+          }
+        }
+      }
+      for (const c of activeCards) {
+        const dd = clampDay(c.dueDay, daysInMonth);
+        if (dd !== d) continue;
+        const list = cardDuesByDay.get(dd) ?? [];
+        list.push({
+          cardId: c.id,
+          cardName: c.name,
+          last4: c.last4,
+          minPayment: round2(Math.min(c.balance, Math.max(0, c.minPayment))),
+          balance: round2(autoRemBal.get(c.id) ?? 0),
+        });
+        cardDuesByDay.set(dd, list);
+      }
+    }
+    for (const c of effectiveCards) {
+      const endBal = round2(autoRemBal.get(c.id) ?? 0);
+      endingCardBalancesById[c.id] = endBal;
+      rolledCardBalancesById[c.id] = endBal;
+    }
+    for (const p of cardPayments) {
+      p.remainingAfter = endingCardBalancesById[p.cardId] ?? 0;
+    }
   }
 
   // Order action table by priority / recommended amount descending
@@ -1271,47 +1553,43 @@ export function computeOptimalCardPaymentPlan(
   }
   const endingCash = round2(finalCurve[daysInMonth] ?? startingLiquidCash);
 
-  const cardDuesByDay = new Map<
-    number,
-    Array<{ cardId: number; cardName: string; last4: string; minPayment: number; balance: number }>
-  >();
-  for (const c of activeCards) {
-    const dd = clampDay(c.dueDay, daysInMonth);
-    const list = cardDuesByDay.get(dd) ?? [];
-    list.push({
-      cardId: c.id,
-      cardName: c.name,
-      last4: c.last4,
-      minPayment: round2(Math.min(c.balance, Math.max(0, c.minPayment))),
-      balance: c.balance,
-    });
-    cardDuesByDay.set(dd, list);
-  }
-
   const totalCardBudgetScheduled = round2(
     cardPayments.reduce((s, p) => s + p.recommendedAmount, 0)
   );
+  const actualCardObligationCeiling = round2(totalCardDebt + statementInterestTotal);
   const totalAllocatedTarget = round2(
-    Array.from(allocById.values()).reduce((s, v) => s + v, 0)
+    Math.min(remainingMonthCardBudget, actualCardObligationCeiling)
   );
   const cardBudgetAdjustedBy = round2(
     Math.max(0, totalAllocatedTarget - totalCardBudgetScheduled)
   );
+  const recomputedUnallocatedExtra = round2(
+    Math.max(0, remainingMonthCardBudget - actualCardObligationCeiling)
+  );
 
   const calendarDays: CalendarDayCell[] = [];
+  let runningPersonalDebtBal = startingPersonalDebtBalance;
   for (let d = 1; d <= daysInMonth; d++) {
     const openingCash =
       d === 1 ? startingLiquidCash : round2(finalCurve[d - 1] ?? startingLiquidCash);
+    const personalOnDay = round2(personalDebtByDay[d] ?? 0);
+    const personalBefore = runningPersonalDebtBal;
+    const personalAfter = round2(Math.max(0, runningPersonalDebtBal - personalOnDay));
+    runningPersonalDebtBal = personalAfter;
     calendarDays.push({
       day: d,
       dateIso: `${ymPrefix}-${String(d).padStart(2, "0")}`,
       isPastDay: d < activeStartDay,
       openingCash,
       cardDues: cardDuesByDay.get(d) ?? [],
+      statementCloses: statementClosesByDay.get(d) ?? [],
       recommendedPays: paysByDay.get(d) ?? [],
+      loggedPayments: loggedByDay.get(d) ?? [],
       expenses: expensesListByDay.get(d) ?? [],
       incomes: incomesListByDay.get(d) ?? [],
-      personalDebtPayment: round2(personalDebtByDay[d] ?? 0),
+      personalDebtPayment: personalOnDay,
+      personalDebtRemainingBefore: personalBefore,
+      personalDebtRemainingAfter: personalAfter,
       projectedCash: finalCurve[d] ?? startingLiquidCash,
     });
   }
@@ -1327,14 +1605,17 @@ export function computeOptimalCardPaymentPlan(
     upcomingExpensesTotal,
     totalMinimums,
     totalCardDebt,
+    statementInterestTotal,
     requestedCardBudget: safeBudget,
     totalCardBudget: totalCardBudgetScheduled,
+    loggedCardTotalThisMonth,
+    loggedPersonalDebtThisMonth,
     cardBudgetAdjustedBy,
     personalDebtPlanned,
     personalDebtScheduled,
     personalDebtAdjustedBy,
     personalDebtDay,
-    unallocatedExtra,
+    unallocatedExtra: recomputedUnallocatedExtra,
     budgetShortfall,
     totalScheduledExpenses,
     scheduledExpenses,
@@ -1347,5 +1628,10 @@ export function computeOptimalCardPaymentPlan(
     budgetsWithDueDateCount,
     budgetsTotalCount: state.budgets.length,
     strategyUsed: strategy,
+    startingCardBalancesById,
+    endingCardBalancesById,
+    rolledCardBalancesById,
+    startingPersonalDebtBalance,
+    endingPersonalDebtBalance,
   };
 }

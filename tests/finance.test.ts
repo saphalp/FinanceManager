@@ -31,7 +31,9 @@ import {
   simulatePortfolioGrowth,
 } from "../src/lib/investments-engine.ts";
 import {
+  adjustSyncedCardBalanceForInFlightManualPayments,
   deduplicateByExternalId,
+  findSupersededManualPaymentTxIds,
   findSupersededPendingIds,
   foldPlaidSyncPages,
   formatRelativeSyncAge,
@@ -1577,13 +1579,14 @@ describe("card-payment-planner (optimal card payment schedule & calendar)", () =
     );
     assert.equal(thuPlan.totalScheduledExpenses, 2350); // Rent 1800 + Utilities 200 + Auto 350
 
-    // Every Thursday carries card payment instructions & total across Thursdays equals $1,500 budget
+    // Earliest safe Thursdays are front-loaded chronologically to minimize interest, and total across Thursdays equals $1,500 budget
     const totalAcrossThursdays = thuPlan.paydaySchedule.reduce(
       (s, w) => s + w.totalCardPayment,
       0
     );
     assert.equal(Math.round(totalAcrossThursdays * 100) / 100, 1500);
-    assert.ok(thuPlan.paydaySchedule.every((w) => w.payments.length > 0 && w.totalCardPayment > 0));
+    assert.ok(thuPlan.paydaySchedule[0].totalCardPayment > 0);
+    assert.ok(thuPlan.paydaySchedule[0].totalCardPayment >= thuPlan.paydaySchedule[1].totalCardPayment);
 
     // Calendar cells on every Thursday match paydaySchedule payments and show paycheck inflows
     for (const wk of thuPlan.paydaySchedule) {
@@ -1757,7 +1760,8 @@ describe("card-payment-planner (optimal card payment schedule & calendar)", () =
     assert.equal(decPlan.calendarDays[15].projectedCash, 2000); // Dec 16 opening/closing $2,000
     assert.equal(decPlan.calendarDays[16].openingCash, 2000); // Dec 17 opens at $2,000
 
-    // Jan 2027 carries forward Dec 31 endingCash ($4,150) and applies $1,400 across all 4 Thursdays
+    // Jan 2027 carries forward Dec 31 endingCash ($4,150) AND reduced Chase Sapphire balance ($1,000 + Dec 25 statement APR interest $20.83 = $1,020.83),
+    // pays it off early on Jan 7 before Jan 25 statement close ($0 Jan interest), and leaves $479.17 unallocated from the $1,500 budget.
     const janPlan = computeOptimalCardPaymentPlan(
       state,
       1500,
@@ -1771,10 +1775,18 @@ describe("card-payment-planner (optimal card payment schedule & calendar)", () =
         scheduleStartDateIso: "2026-12-16",
       }
     );
+    assert.equal(decPlan.statementInterestTotal, 20.83);
+    assert.equal(decPlan.calendarDays[24].statementCloses.length, 1);
+    assert.equal(decPlan.calendarDays[24].statementCloses[0].interestAdded, 20.83);
     assert.equal(janPlan.startingCash, 4150);
+    assert.equal(janPlan.startingCardBalancesById[1], 1020.83);
+    assert.equal(janPlan.endingCardBalancesById[1], 0);
+    assert.equal(janPlan.statementInterestTotal, 0);
+    assert.equal(janPlan.totalCardBudget, 1020.83);
+    assert.equal(janPlan.unallocatedExtra, 479.17);
     assert.equal(janPlan.projectedIncomeTotal, 5600); // 4 Thursdays in Jan 2027: 7, 14, 21, 28
     assert.equal(janPlan.upcomingExpensesTotal, 2050); // Rent 1500 + Utilities 200 + Auto 350
-    assert.equal(janPlan.endingCash, 6200); // 4150 + 5600 - 2050 - 1500
+    assert.equal(janPlan.endingCash, 6679.17); // 4150 + 5600 - 2050 - 1020.83
 
     // Rent never falls on Saturday or Sunday and is always strictly before the 5th (Days 1..4)
     // May 2027: May 1 = Sat, May 2 = Sun -> May 3 (Mon)
@@ -1982,6 +1994,12 @@ describe("card-payment-planner (optimal card payment schedule & calendar)", () =
     assert.equal(janTight.personalDebtScheduled, 1000);
     assert.equal(janTight.personalDebtDay, 28); // Thursdays in Jan 2027: 7, 14, 21, 28
     assert.equal(janTight.calendarDays[27].personalDebtPayment, 1000);
+    assert.equal(janTight.startingPersonalDebtBalance, 5000);
+    assert.equal(janTight.calendarDays[26].personalDebtRemainingAfter, 5000);
+    assert.equal(janTight.calendarDays[27].personalDebtRemainingBefore, 5000);
+    assert.equal(janTight.calendarDays[27].personalDebtRemainingAfter, 4000);
+    assert.equal(janTight.calendarDays[30].personalDebtRemainingAfter, 4000);
+    assert.equal(janTight.endingPersonalDebtBalance, 4000);
     assert.equal(janTight.paydaySchedule.find((w) => w.day === 28)?.personalDebtPayment, 1000);
     assert.equal(janTight.paydaySchedule.find((w) => w.day === 7)?.personalDebtPayment, 0);
     assert.ok(janTight.cardBudgetAdjustedBy > 0);
@@ -2002,10 +2020,10 @@ describe("card-payment-planner (optimal card payment schedule & calendar)", () =
       ) / 100;
     assert.equal(janTight.endingCash, expectedJanEnd);
 
-    // 3) Feb 2027: final Thursday is Feb 25
+    // 3) Feb 2027 (same $4,000 budget): final Thursday is Feb 25
     const febTight = computeOptimalCardPaymentPlan(
       tightState,
-      2000,
+      4000,
       "avalanche",
       2027,
       1,
@@ -2021,7 +2039,222 @@ describe("card-payment-planner (optimal card payment schedule & calendar)", () =
     );
     assert.equal(febTight.personalDebtDay, 25); // Thursdays in Feb 2027: 4, 11, 18, 25
     assert.equal(febTight.personalDebtScheduled, 1000);
+    assert.equal(febTight.startingPersonalDebtBalance, 4000);
+    assert.equal(febTight.calendarDays[24].personalDebtRemainingBefore, 4000);
+    assert.equal(febTight.calendarDays[24].personalDebtRemainingAfter, 3000);
+    assert.equal(febTight.endingPersonalDebtBalance, 3000);
     assert.ok(febTight.minProjectedCash >= 0);
+
+    // 3b) Smaller personal debt ($1,500 total): Jan pays $1,000 -> $500, Feb pays remaining $500 -> $0, Mar schedules $0
+    const smallPersonalState: FinanceState = {
+      ...tightState,
+      bankAccounts: [{ ...tightState.bankAccounts[0], balance: 3000 }],
+      personalDebts: [{ ...tightState.personalDebts[0], balance: 1500, originalAmount: 1500 }],
+    };
+    const febSmallPersonal = computeOptimalCardPaymentPlan(
+      smallPersonalState,
+      2000,
+      "avalanche",
+      2027,
+      1,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+        preventNegativeCash: true,
+        personalDebtMonthlyBudget: 1000,
+        personalDebtStartYm: "2027-01",
+      }
+    );
+    assert.equal(febSmallPersonal.startingPersonalDebtBalance, 500);
+    assert.equal(febSmallPersonal.personalDebtScheduled, 500);
+    assert.equal(febSmallPersonal.endingPersonalDebtBalance, 0);
+    assert.equal(febSmallPersonal.calendarDays[24].personalDebtRemainingAfter, 0);
+
+    const marSmallPersonal = computeOptimalCardPaymentPlan(
+      smallPersonalState,
+      2000,
+      "avalanche",
+      2027,
+      2,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+        preventNegativeCash: true,
+        personalDebtMonthlyBudget: 1000,
+        personalDebtStartYm: "2027-01",
+      }
+    );
+    assert.equal(marSmallPersonal.startingPersonalDebtBalance, 0);
+    assert.equal(marSmallPersonal.personalDebtScheduled, 0);
+
+    // 4) Future dates carry forward cumulative card payments both within a month and across Dec -> Jan -> Feb
+    // Within Jan 2027, consecutive Thursdays decrement the balance continuously (no reset to initial balance)
+    const janPayCells = janTight.calendarDays.filter((c) => c.recommendedPays.length > 0);
+    assert.ok(janPayCells.length >= 2);
+    const firstJanCellPay = janPayCells[0].recommendedPays[0];
+    const secondJanCellPay = janPayCells
+      .find((c, idx) => idx > 0 && c.recommendedPays.some((p) => p.cardId === firstJanCellPay.cardId))
+      ?.recommendedPays.find((p) => p.cardId === firstJanCellPay.cardId);
+    if (secondJanCellPay) {
+      assert.equal(
+        secondJanCellPay.balance,
+        firstJanCellPay.remainingAfter,
+        "Second payment date in same month should start from first payment's remainingAfter"
+      );
+    }
+    // Across months, Jan & Feb starting balances reflect prior month payments + interest, NOT original balances
+    assert.equal(janTight.startingCardBalancesById[1], decTight.rolledCardBalancesById[1]);
+    assert.ok(janTight.startingCardBalancesById[1] < 4000);
+    assert.equal(febTight.startingCardBalancesById[1], janTight.rolledCardBalancesById[1]);
+    assert.equal(febTight.startingCardBalancesById[2], janTight.rolledCardBalancesById[2]);
+    assert.ok(febTight.startingCardBalancesById[2] < 2500);
+  });
+
+  it("accounts for statement-cycle interest on before/after balances and front-loads $3,000+ card payments ASAP", () => {
+    const dec16Ref = new Date(2026, 11, 16);
+    const stmtState: FinanceState = {
+      taxSettings: {
+        id: 1,
+        grossAnnual: 120000,
+        stateCode: "LA",
+        filingStatus: "single",
+        preTax401kPct: 0,
+        preTaxHsaAnnual: 0,
+        preTaxHealthMonthly: 0,
+        payFrequency: "weekly",
+        monthlyExtraDebtBudget: 3000,
+        updatedAt: "",
+      },
+      paycheck: {
+        grossAnnual: 120000,
+        preTax401kAnnual: 0,
+        preTaxHsaAnnual: 0,
+        preTaxHealthAnnual: 0,
+        totalPreTaxAnnual: 0,
+        federalStandardDeduction: 16100,
+        federalTaxableIncome: 103900,
+        federalTaxAnnual: 18000,
+        federalBrackets: [],
+        laStandardDeduction: 12875,
+        laTaxableIncome: 107125,
+        laTaxAnnual: 3000,
+        socialSecurityAnnual: 7440,
+        medicareAnnual: 1740,
+        ficaAnnual: 9180,
+        totalTaxAnnual: 30180,
+        netAnnual: 89820,
+        netMonthly: 7485,
+        netBiweekly: 3454.62,
+        netWeekly: 1400,
+        grossMonthly: 10000,
+        grossBiweekly: 4615.38,
+        grossWeekly: 2307.69,
+        effectiveTaxRatePct: 25.15,
+        marginalFederalRatePct: 22,
+      },
+      creditCards: [
+        {
+          id: 1,
+          name: "Sapphire",
+          issuer: "Chase",
+          last4: "4242",
+          balance: 4000,
+          creditLimit: 10000,
+          apr: 24,
+          minPayment: 100,
+          dueDay: 18,
+          statementDay: 25, // closes AFTER Dec 24 pay, BEFORE Dec 31 pay
+          rewards: { groceries: 1, dining: 3, gas: 1, travel: 3, streaming: 3, online: 1, other: 1 },
+          color: "#111",
+          connectionStatus: "plaid",
+          lastSyncedAt: null,
+          notes: "",
+        },
+      ],
+      autoLoan: {
+        id: 1,
+        lender: "Ally",
+        vehicleName: "Civic",
+        originalAmount: 18000,
+        currentBalance: 8000,
+        apr: 5,
+        monthlyPayment: 350,
+        dueDay: 20,
+        termMonths: 60,
+        remainingMonths: 24,
+        estimatedVehicleValue: 16000,
+      },
+      personalDebts: [],
+      debtPaymentLogs: [],
+      budgets: [
+        { id: 1, category: "Rent & Housing", monthlyLimit: 1500, isEssential: true, spendCategory: "other", dueDay: 1 },
+      ],
+      transactions: [],
+      bankAccounts: [
+        {
+          id: 1,
+          name: "Checking",
+          institution: "Chase",
+          accountType: "checking",
+          balance: 1800,
+          last4: "9999",
+          apy: 0,
+          isLiquid: true,
+          connectionStatus: "plaid",
+          lastSyncedAt: null,
+        },
+      ],
+      goals: [],
+      snapshots: [],
+      connections: [],
+      categoryRules: [],
+    };
+
+    // With $1,800 starting checking + Dec 17 (+1,400) + Dec 24 (+1,400) + Dec 31 (+1,400) - Auto D20 (350) - Jan 4 Rent reserve (1,500)
+    // max available in Dec = $4,150; budget = $3,000. Dec 17 pays as much as cash allows early!
+    const decStmt = computeOptimalCardPaymentPlan(
+      stmtState,
+      3000,
+      "avalanche",
+      2026,
+      11,
+      dec16Ref,
+      {
+        paydayWeekday: 4,
+        weeklyPaycheckAmount: 1400,
+        scheduleStartDateIso: "2026-12-16",
+        preventNegativeCash: true,
+      }
+    );
+
+    const pay17 = decStmt.calendarDays[16].recommendedPays[0];
+    const pay24 = decStmt.calendarDays[23].recommendedPays[0];
+    const stmt25 = decStmt.calendarDays[24].statementCloses[0];
+    const pay31 = decStmt.calendarDays[30].recommendedPays[0];
+
+    // Dec 17 + Dec 24 front-load early payments before Dec 25 statement close
+    assert.ok(pay17 && pay17.recommendedAmount >= 2500);
+    // Dec 25 statement closes and accrues 24% APR / 12 = 2% on remaining balance after Dec 17 & 24 payments
+    assert.ok(stmt25, "Expected statement closing interest event on Dec 25");
+    const remAfterDec24 = (pay24 ?? pay17).remainingAfter!;
+    assert.equal(stmt25.balanceBeforeInterest, remAfterDec24);
+    assert.equal(stmt25.interestAdded, Math.round(remAfterDec24 * 0.02 * 100) / 100);
+    assert.equal(stmt25.balanceAfterInterest, Math.round((remAfterDec24 + stmt25.interestAdded) * 100) / 100);
+
+    // If a Dec 31 payment happens after Dec 25 statement close, its "before" balance reflects Dec 25 interest!
+    if (pay31) {
+      assert.equal(pay31.balance, stmt25.balanceAfterInterest);
+      assert.equal(
+        pay31.remainingAfter,
+        Math.round((stmt25.balanceAfterInterest - pay31.recommendedAmount) * 100) / 100
+      );
+    }
+    assert.equal(decStmt.endingCardBalancesById[1], decStmt.rolledCardBalancesById[1]);
+    assert.ok(decStmt.minProjectedCash >= 0);
   });
 });
 
@@ -2833,6 +3066,289 @@ describe("transaction polling deduplication", () => {
       ]
     );
     assert.deepEqual(superseded, [101]);
+  });
+
+  it("reconciles logged manual debt payments with delayed synced card/bank payments without duplicating transactions or bouncing balances", () => {
+    const knownCards = [
+      { id: 1, name: "Sapphire", issuer: "Chase" },
+      { id: 2, name: "Double Cash", issuer: "Citi" },
+    ];
+
+    // 1. Manual "Payment to Sapphire" ($1,500 on Dec 16) is superseded when card statement posts "AUTOMATIC PAYMENT - THANK" 3 days later (Dec 19)
+    const manualToRemove = findSupersededManualPaymentTxIds(
+      [
+        {
+          cardId: 1,
+          cardName: "Sapphire",
+          cardIssuer: "Chase",
+          amount: 1500,
+          date: "2026-12-19",
+          merchant: "AUTOMATIC PAYMENT - THANK",
+        },
+      ],
+      [
+        { id: 501, amount: 1500, date: "2026-12-16", merchant: "Payment to Sapphire" },
+        { id: 502, amount: 500, date: "2026-12-16", merchant: "Payment to Double Cash" },
+      ],
+      knownCards
+    );
+    assert.deepEqual(manualToRemove, [501]);
+
+    // Also matches checking-side ACH payment naming issuer ("CHASE CREDIT CRD EPAY")
+    const checkingMatchRemove = findSupersededManualPaymentTxIds(
+      [
+        {
+          cardId: null,
+          cardName: "Total Checking",
+          cardIssuer: null,
+          amount: 500,
+          date: "2026-12-20",
+          merchant: "CITI CARD ONLINE PAYMENT",
+        },
+      ],
+      [{ id: 502, amount: 500, date: "2026-12-16", merchant: "Payment to Double Cash" }],
+      knownCards
+    );
+    assert.deepEqual(checkingMatchRemove, [502]);
+
+    // 2. While payment is in flight (Dec 17, Plaid still shows $4,000, DB already subtracted $1,500 -> $2,500), keep $2,500 (or $2,620 with $120 new spend)
+    const nowMs = Date.parse("2026-12-17T18:00:00Z");
+    const inFlightAdjusted = adjustSyncedCardBalanceForInFlightManualPayments({
+      incomingPlaidBalance: 4000,
+      existingDbBalance: 2500,
+      recentLogs: [{ amount: 1500, paidAt: "2026-12-16T20:00:00Z" }],
+      syncedPaymentTxs: [],
+      nowMs,
+    });
+    assert.equal(inFlightAdjusted, 2500);
+
+    // Preserves new card purchases ($120) on top of the reduced balance before payment settles
+    const withNewSpend = adjustSyncedCardBalanceForInFlightManualPayments({
+      incomingPlaidBalance: 4120,
+      existingDbBalance: 2500,
+      recentLogs: [{ amount: 1500, paidAt: "2026-12-16T20:00:00Z" }],
+      syncedPaymentTxs: [],
+      nowMs,
+    });
+    assert.equal(withNewSpend, 2620);
+
+    // NEVER double-subtracts once Plaid already reduced balance OR once synced payment tx posts
+    const alreadyReducedInPlaid = adjustSyncedCardBalanceForInFlightManualPayments({
+      incomingPlaidBalance: 2500,
+      existingDbBalance: 2500,
+      recentLogs: [{ amount: 1500, paidAt: "2026-12-16T20:00:00Z" }],
+      syncedPaymentTxs: [],
+      nowMs,
+    });
+    assert.equal(alreadyReducedInPlaid, 2500);
+
+    const onceSyncedTxPosts = adjustSyncedCardBalanceForInFlightManualPayments({
+      incomingPlaidBalance: 2500,
+      existingDbBalance: 2500,
+      recentLogs: [{ amount: 1500, paidAt: "2026-12-16T20:00:00Z" }],
+      syncedPaymentTxs: [{ amount: 1500, date: "2026-12-19" }],
+      nowMs: Date.parse("2026-12-19T18:00:00Z"),
+    });
+    assert.equal(onceSyncedTxPosts, 2500);
+
+    // 3. computeRecordedDebtPayments dedupes across 3-day posting lag & card issuer wording
+    const recorded = computeRecordedDebtPayments({
+      taxSettings: {
+        id: 1, grossAnnual: 90000, stateCode: "LA", filingStatus: "single",
+        preTax401kPct: 0, preTaxHsaAnnual: 0, preTaxHealthMonthly: 0,
+        payFrequency: "weekly", monthlyExtraDebtBudget: 3000, updatedAt: "",
+      },
+      paycheck: {
+        grossAnnual: 90000, preTax401kAnnual: 0, preTaxHsaAnnual: 0, preTaxHealthAnnual: 0,
+        totalPreTaxAnnual: 0, federalStandardDeduction: 16100, federalTaxableIncome: 73900,
+        federalTaxAnnual: 11000, federalBrackets: [], laStandardDeduction: 12875,
+        laTaxableIncome: 77125, laTaxAnnual: 2300, socialSecurityAnnual: 5580,
+        medicareAnnual: 1305, ficaAnnual: 6885, totalTaxAnnual: 20185, netAnnual: 69815,
+        netMonthly: 5817.92, netBiweekly: 2685.19, netWeekly: 1400, grossMonthly: 7500,
+        grossBiweekly: 3461.54, grossWeekly: 1730.77, effectiveTaxRatePct: 22.4, marginalFederalRatePct: 22,
+      },
+      creditCards: [
+        {
+          id: 1, name: "Sapphire", issuer: "Chase", last4: "4242", balance: 2500,
+          creditLimit: 10000, apr: 24, minPayment: 100, dueDay: 22, statementDay: 25,
+          rewards: { groceries: 1, dining: 3, gas: 1, travel: 3, streaming: 3, online: 1, other: 1 },
+          color: "#111", connectionStatus: "plaid", lastSyncedAt: null, notes: "",
+        },
+      ],
+      autoLoan: {
+        id: 1, lender: "Ally", vehicleName: "Civic", originalAmount: 18000, currentBalance: 8000,
+        apr: 5, monthlyPayment: 350, dueDay: 20, termMonths: 60, remainingMonths: 24, estimatedVehicleValue: 16000,
+      },
+      personalDebts: [],
+      debtPaymentLogs: [
+        {
+          id: 10, targetType: "card", targetId: 1, targetName: "Sapphire",
+          amount: 1500, note: "Scheduled pay", paidAt: "2026-12-16T20:00:00Z",
+        },
+      ],
+      bankAccounts: [],
+      transactions: [
+        {
+          id: 901, accountId: 1, cardId: null, accountName: "Total Checking",
+          date: "2026-12-19", merchant: "CHASE CREDIT CRD EPAY", category: "Credit Card Payment",
+          amount: 1500, type: "payment", notes: "Synced",
+        },
+      ],
+      budgets: [], goals: [], snapshots: [], connections: [], categoryRules: [],
+    });
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0].id, "log-10");
+  });
+
+  it("supports Wednesday paydate schedule starting Dec 16, 2026 and month-end personal debt on Jan 27, 2027", () => {
+    const dec16Ref = new Date(2026, 11, 16);
+    const wedState: FinanceState = {
+      taxSettings: {
+        id: 1, grossAnnual: 100000, stateCode: "LA", filingStatus: "single",
+        preTax401kPct: 0, preTaxHsaAnnual: 0, preTaxHealthMonthly: 0,
+        payFrequency: "weekly", monthlyExtraDebtBudget: 3000, updatedAt: "",
+      },
+      paycheck: {
+        grossAnnual: 100000, preTax401kAnnual: 0, preTaxHsaAnnual: 0, preTaxHealthAnnual: 0,
+        totalPreTaxAnnual: 0, federalStandardDeduction: 16100, federalTaxableIncome: 83900,
+        federalTaxAnnual: 13170, federalBrackets: [], laStandardDeduction: 12875,
+        laTaxableIncome: 87125, laTaxAnnual: 2613.75, socialSecurityAnnual: 6200,
+        medicareAnnual: 1450, ficaAnnual: 7650, totalTaxAnnual: 23433.75, netAnnual: 72800,
+        netMonthly: 6066.67, netBiweekly: 2800, netWeekly: 1400, grossMonthly: 8333.33,
+        grossBiweekly: 3846.15, grossWeekly: 1923.08, effectiveTaxRatePct: 23.43, marginalFederalRatePct: 22,
+      },
+      creditCards: [
+        {
+          id: 1, name: "Sapphire", issuer: "Chase", last4: "4242", balance: 4000,
+          creditLimit: 10000, apr: 24, minPayment: 100, dueDay: 22, statementDay: 25,
+          rewards: { groceries: 1, dining: 3, gas: 1, travel: 3, streaming: 3, online: 1, other: 1 },
+          color: "#111", connectionStatus: "plaid", lastSyncedAt: null, notes: "",
+        },
+      ],
+      autoLoan: {
+        id: 1, lender: "Ally", vehicleName: "Civic", originalAmount: 18000, currentBalance: 8000,
+        apr: 5, monthlyPayment: 350, dueDay: 20, termMonths: 60, remainingMonths: 24, estimatedVehicleValue: 16000,
+      },
+      personalDebts: [], debtPaymentLogs: [],
+      budgets: [{ id: 1, category: "Rent & Housing", monthlyLimit: 1500, isEssential: true, spendCategory: "other", dueDay: 1 }],
+      transactions: [],
+      bankAccounts: [
+        { id: 1, name: "Checking", institution: "Chase", accountType: "checking", last4: "9999", balance: 1500, apy: 0, isLiquid: true, connectionStatus: "plaid", lastSyncedAt: null },
+        { id: 2, name: "High-Yield Savings", institution: "Ally", accountType: "savings", last4: "4444", balance: 10000, apy: 4.2, isLiquid: true, connectionStatus: "plaid", lastSyncedAt: null },
+      ],
+      goals: [], snapshots: [], connections: [], categoryRules: [],
+    };
+    // Wednesdays in Dec 2026 starting Dec 16: payment slots [16, 23, 30],
+    // excludes $10,000 Savings account from today's starting cash ($1,500 checking only!),
+    // and Dec 16 paycheck is already in current checking ($1,500), so ONLY Dec 23 & Dec 30 add +$1,400 ($2,800 total income)!
+    const decWed = computeOptimalCardPaymentPlan(wedState, 3000, "avalanche", 2026, 11, dec16Ref, {
+      paydayWeekday: 3, weeklyPaycheckAmount: 1400, scheduleStartDateIso: "2026-12-16",
+      preventNegativeCash: true, personalDebtMonthlyBudget: 1000, personalDebtStartYm: "2027-01",
+    });
+    assert.equal(decWed.startingCash, 1500);
+    assert.deepEqual(decWed.paydaySchedule.map((w) => w.day), [16, 23, 30]);
+    assert.equal(decWed.projectedIncomeTotal, 2800); // Dec 23 + Dec 30 only (no +$1,400 on Dec 16!)
+    assert.equal(decWed.calendarDays[15].incomes.length, 0);
+    assert.ok(decWed.calendarDays[15].projectedCash <= 1500);
+    assert.ok(decWed.minProjectedCash >= 0);
+
+    // Wednesdays in Jan 2027: Jan 6, 13, 20, 27 -> $1,000 personal debt scheduled on final Wednesday Jan 27
+    const janWed = computeOptimalCardPaymentPlan(wedState, 3000, "avalanche", 2027, 0, dec16Ref, {
+      paydayWeekday: 3, weeklyPaycheckAmount: 1400, scheduleStartDateIso: "2026-12-16",
+      preventNegativeCash: true, personalDebtMonthlyBudget: 1000, personalDebtStartYm: "2027-01",
+    });
+    assert.deepEqual(janWed.paydaySchedule.map((w) => w.day), [6, 13, 20, 27]);
+    assert.equal(janWed.personalDebtDay, 27);
+    assert.equal(janWed.personalDebtScheduled, 1000);
+    assert.ok(janWed.minProjectedCash >= 0);
+
+    // After logging Dec 16 payment ($1,100 on Sapphire), Dec 16 clears the pending card suggestion
+    // and displays it in loggedPayments while remaining Dec budget shifts to Dec 23 / Dec 30.
+    const loggedState: FinanceState = {
+      ...wedState,
+      creditCards: [{ ...wedState.creditCards[0], balance: 2900 }],
+      debtPaymentLogs: [
+        {
+          id: 99,
+          targetType: "card",
+          targetId: 1,
+          targetName: "Sapphire",
+          amount: 1100,
+          note: "Scheduled 2026-12-16 payment",
+          paidAt: "2026-12-16T20:55:00Z",
+        },
+      ],
+      transactions: [
+        {
+          id: 888,
+          accountId: null,
+          cardId: null,
+          accountName: "Primary Checking",
+          date: "2026-12-16",
+          merchant: "Payment to Sapphire",
+          category: "Credit Card Payment",
+          amount: 1100,
+          type: "payment",
+          notes: "Scheduled 2026-12-16 payment",
+        },
+      ],
+    };
+    const decAfterLog = computeOptimalCardPaymentPlan(loggedState, 3000, "avalanche", 2026, 11, dec16Ref, {
+      paydayWeekday: 3, weeklyPaycheckAmount: 1400, scheduleStartDateIso: "2026-12-16",
+      preventNegativeCash: true, personalDebtMonthlyBudget: 1000, personalDebtStartYm: "2027-01",
+    });
+    assert.equal(decAfterLog.calendarDays[15].recommendedPays.length, 0);
+    assert.equal(decAfterLog.calendarDays[15].loggedPayments.length, 1);
+    assert.equal(decAfterLog.calendarDays[15].loggedPayments[0].amount, 1100);
+    assert.equal(decAfterLog.loggedCardTotalThisMonth, 1100);
+    assert.ok(decAfterLog.totalCardBudget <= 1900); // Only remaining portion of $3,000 budget left for Dec 23/30
+    assert.equal(decAfterLog.startingCash, 400); // Checking ($1,500) minus unsettled $1,100 manual payment placeholder
+    assert.ok(decAfterLog.minProjectedCash >= 0);
+
+    // Same for Personal Debt logged on Jan 27: removes duplicate suggestion on Jan 27 and records logged payment
+    const loggedPersonalJanState: FinanceState = {
+      ...wedState,
+      personalDebts: [
+        {
+          id: 1,
+          personName: "Friend",
+          direction: "owed_by_me",
+          balance: 2000,
+          originalAmount: 3000,
+          dueNote: "",
+          priority: 1,
+          notes: "",
+          updatedAt: "2027-01-27",
+        },
+      ],
+      debtPaymentLogs: [
+        {
+          id: 100,
+          targetType: "personal",
+          targetId: 1,
+          targetName: "Friend",
+          amount: 1000,
+          note: "Month-end personal debt payment (2027-01-27)",
+          paidAt: "2027-01-27T12:00:00Z",
+        },
+      ],
+    };
+    const janAfterPersonalLog = computeOptimalCardPaymentPlan(
+      loggedPersonalJanState,
+      3000,
+      "avalanche",
+      2027,
+      0,
+      dec16Ref,
+      {
+        paydayWeekday: 3, weeklyPaycheckAmount: 1400, scheduleStartDateIso: "2026-12-16",
+        preventNegativeCash: true, personalDebtMonthlyBudget: 1000, personalDebtStartYm: "2027-01",
+      }
+    );
+    assert.equal(janAfterPersonalLog.personalDebtScheduled, 0);
+    assert.equal(janAfterPersonalLog.calendarDays[26].personalDebtPayment, 0);
+    assert.equal(janAfterPersonalLog.calendarDays[26].loggedPayments.length, 1);
+    assert.equal(janAfterPersonalLog.loggedPersonalDebtThisMonth, 1000);
   });
 });
 

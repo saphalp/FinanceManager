@@ -43,7 +43,9 @@ import {
 } from "./types";
 import { normalizeSecurityType } from "./investments-engine";
 import {
+  adjustSyncedCardBalanceForInFlightManualPayments,
   deduplicateByExternalId,
+  findSupersededManualPaymentTxIds,
   findSupersededPendingIds,
   isSyncedTransactionNote,
 } from "./sync-utils";
@@ -120,7 +122,7 @@ async function seedInitialData(supabase: SupabaseClient): Promise<void> {
       pre_tax_hsa_annual: 0,
       pre_tax_health_monthly: 0,
       pay_frequency: "biweekly",
-      monthly_extra_debt_budget: 1400,
+      monthly_extra_debt_budget: 3000,
       updated_at: now,
     },
     { onConflict: "id" }
@@ -1866,10 +1868,29 @@ export async function applySyncedData(
     }
   }
 
+  const sevenDaysAgoIso = new Date(Date.now() - 7 * 86_400_000).toISOString().slice(0, 10);
+  const [{ data: recentCardLogs }, { data: recentSyncedCardPayTxs }] =
+    cards.length > 0
+      ? await Promise.all([
+          supabase
+            .from("debt_payment_logs")
+            .select("target_id, amount, paid_at")
+            .eq("target_type", "card")
+            .gte("paid_at", `${sevenDaysAgoIso}T00:00:00.000Z`),
+          supabase
+            .from("transactions")
+            .select("card_id, amount, date, notes")
+            .eq("type", "payment")
+            .not("card_id", "is", null)
+            .in("notes", ["Synced", "Synced (Pending)"])
+            .gte("date", sevenDaysAgoIso),
+        ])
+      : [{ data: [] }, { data: [] }];
+
   for (const c of cards) {
     const { data: existing } = await supabase
       .from("credit_cards")
-      .select("id, name, apr, min_payment, credit_limit, due_day, statement_day")
+      .select("id, name, balance, apr, min_payment, credit_limit, due_day, statement_day")
       .eq("external_id", c.externalId)
       .maybeSingle();
 
@@ -1880,13 +1901,36 @@ export async function applySyncedData(
       syncedCardIdByName.set(persistedName, existing.id);
       syncedCardIdByExtId.set(c.externalId, existing.id);
       syncedCardNameByExtId.set(c.externalId, persistedName);
+
+      const cardLogs = (recentCardLogs ?? [])
+        .filter((l) => Number(l.target_id) === existing.id)
+        .map((l) => ({ amount: Number(l.amount), paidAt: String(l.paid_at ?? "") }));
+      const cardSyncedPays = [
+        ...(recentSyncedCardPayTxs ?? [])
+          .filter((tx) => Number(tx.card_id) === existing.id)
+          .map((tx) => ({ amount: Number(tx.amount), date: String(tx.date ?? "") })),
+        ...[...txs, ...(txOptions?.modifiedTxs ?? [])]
+          .filter(
+            (t) =>
+              t.accountExternalId === c.externalId &&
+              (t.type === "payment" || isPaymentCategory(t.category))
+          )
+          .map((t) => ({ amount: Number(t.amount), date: t.date })),
+      ];
+      const safeBalance = adjustSyncedCardBalanceForInFlightManualPayments({
+        incomingPlaidBalance: c.balance,
+        existingDbBalance: Number(existing.balance ?? 0),
+        recentLogs: cardLogs,
+        syncedPaymentTxs: cardSyncedPays,
+      });
+
       const { error } = await supabase
         .from("credit_cards")
         .update({
           name: persistedName,
           issuer: c.issuer,
           last4: c.last4,
-          balance: c.balance,
+          balance: safeBalance,
           credit_limit: c.creditLimit > 0 ? c.creditLimit : existing.credit_limit,
           apr: c.apr && c.apr > 0 ? c.apr : existing.apr,
           min_payment:
@@ -2162,6 +2206,60 @@ export async function applySyncedData(
             "id",
             supersededIds,
             "Delete superseded pending transactions"
+          );
+        }
+      }
+    }
+
+    // 3b. Deduplicate manual `"Payment to ..."` placeholder transactions once the synced card/bank payment posts (up to 7d lag)
+    const incomingPaymentRows = [...preparedAdded, ...preparedModified].filter(
+      (r) => r.type === "payment" || isPaymentCategory(r.category)
+    );
+    if (incomingPaymentRows.length > 0) {
+      const [{ data: manualPayRows, error: manErr }, { data: cardMetaRows }] = await Promise.all([
+        supabase
+          .from("transactions")
+          .select("id, amount, date, merchant, notes")
+          .is("external_id", null)
+          .eq("type", "payment"),
+        supabase.from("credit_cards").select("id, name, issuer"),
+      ]);
+      throwIfError(manErr, "Fetch manual payment transactions");
+
+      if (manualPayRows && manualPayRows.length > 0) {
+        const knownCards = (cardMetaRows ?? []).map((c) => ({
+          id: Number(c.id),
+          name: String(c.name ?? ""),
+          issuer: (c.issuer as string | null) ?? null,
+        }));
+        const cardById = new Map(knownCards.map((c) => [c.id, c]));
+        const supersededManualIds = findSupersededManualPaymentTxIds(
+          incomingPaymentRows.map((r) => {
+            const linked = r.card_id != null ? cardById.get(r.card_id) : undefined;
+            return {
+              cardId: r.card_id,
+              cardName: linked?.name ?? r.account_name,
+              cardIssuer: linked?.issuer ?? null,
+              amount: Number(r.amount),
+              date: String(r.date),
+              merchant: String(r.merchant),
+            };
+          }),
+          manualPayRows.map((m) => ({
+            id: Number(m.id),
+            amount: Number(m.amount),
+            date: String(m.date),
+            merchant: String(m.merchant ?? ""),
+            notes: (m.notes as string | null) ?? null,
+          })),
+          knownCards
+        );
+        if (supersededManualIds.length > 0) {
+          await deleteTransactionsInChunks(
+            supabase,
+            "id",
+            supersededManualIds,
+            "Delete superseded manual debt payment placeholders"
           );
         }
       }

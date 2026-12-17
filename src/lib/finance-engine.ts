@@ -901,6 +901,8 @@ export function computeRecordedDebtPayments(
     source: "manual",
   }));
 
+  const cardById = new Map(state.creditCards.map((c) => [c.id, c]));
+
   for (const tx of state.transactions) {
     const belongsToCard =
       (tx.cardId != null && cardIdSet.has(tx.cardId)) ||
@@ -913,15 +915,18 @@ export function computeRecordedDebtPayments(
       isBankCreditCardPaymentSignal(tx.merchant, tx.category);
     if (!isPayment) continue;
 
-    // Avoid duplicating a manual debt_payment_log + its companion transaction
+    // Avoid duplicating a manual debt_payment_log + its companion/delayed posted transaction (up to 7d lag)
     const txMs = new Date(`${tx.date}T12:00:00`).getTime();
     const matchesManualLog = state.debtPaymentLogs.some((log) => {
       if (Math.abs(log.amount - tx.amount) > 0.02) return false;
       const logMs = new Date(`${log.paidAt.slice(0, 10)}T12:00:00`).getTime();
-      if (Math.abs(logMs - txMs) > 2 * 24 * 3600 * 1000) return false;
+      const diffDays = (txMs - logMs) / (24 * 3600 * 1000);
+      if (diffDays < -1 || diffDays > 7) return false;
       const merch = tx.merchant.toLowerCase();
+      const linkedCard = log.targetType === "card" ? cardById.get(log.targetId) : undefined;
       return (
         merch.includes(log.targetName.toLowerCase()) ||
+        (linkedCard?.issuer ? merch.includes(linkedCard.issuer.toLowerCase()) : false) ||
         merch.startsWith("payment to ")
       );
     });
